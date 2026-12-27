@@ -10,7 +10,7 @@ process.env.EA_DISABLE_RATE_LIMIT = '1';
 process.env.EA_UPLOAD_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ea-uploads-'));
 
 const { createApp } = await import('../app.js');
-const { get } = await import('../db.js');
+const { get, run } = await import('../db.js');
 
 const PNG_1PX =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -73,6 +73,14 @@ async function register(overrides = {}) {
   };
   const res = await api('/api/auth/register', { method: 'POST', body: payload });
   return { res, cookie: res.status === 201 ? cookieOf(res) : null, payload };
+}
+
+// Accorde un droit Premium de test directement en base (compte sans abonnement Stripe).
+function grantPremium(userId, days = 30) {
+  run('UPDATE users SET premium_until = ? WHERE id = ?', [
+    new Date(Date.now() + days * 86400000).toISOString(),
+    userId,
+  ]);
 }
 
 test('inscription refusée pour les mineurs', async () => {
@@ -186,8 +194,7 @@ test('recherche : filtres de base gratuits, filtres avancés réservés au Premi
   const affinity = await api('/api/members?sort=affinity', { cookie: viewer.cookie });
   assert.equal(affinity.status, 403);
 
-  const activation = await api('/api/premium/activate', { method: 'POST', cookie: viewer.cookie });
-  assert.equal(activation.status, 200);
+  grantPremium(viewer.res.json.user.id);
   const advanced = await api('/api/members?prefs=Cuisine&sort=affinity', { cookie: viewer.cookie });
   assert.equal(advanced.status, 200);
   assert.equal(advanced.json.items.every((m) => m.prefs.includes('Cuisine')), true);
@@ -263,7 +270,7 @@ test('favoris : liste gratuite limitée, illimitée en Premium', async () => {
   assert.equal(list.json.items.length, 10);
   assert.equal(list.json.limit, 10);
 
-  await api('/api/premium/activate', { method: 'POST', cookie: me.cookie });
+  grantPremium(me.res.json.user.id);
   const eleventh = await api(`/api/favorites/${targets[10]}`, { method: 'POST', cookie: me.cookie });
   assert.equal(eleventh.status, 200);
   const list2 = await api('/api/favorites', { cookie: me.cookie });
@@ -276,8 +283,9 @@ test('favoris : liste gratuite limitée, illimitée en Premium', async () => {
   assert.equal(list3.json.items.length, 10);
 });
 
-test('Premium : 9,99 €/mois, activation de démonstration sans paiement, résiliation', async () => {
-  const { cookie } = await register();
+test('Premium : offre 9,99 €/mois, conditions, aucune activation sans paiement', async () => {
+  const me = await register();
+  const { cookie } = me;
   const info = await api('/api/premium', { cookie });
   assert.equal(info.status, 200);
   assert.equal(info.json.price_cents, 999);
@@ -285,21 +293,274 @@ test('Premium : 9,99 €/mois, activation de démonstration sans paiement, rési
   assert.equal(info.json.period, 'mois');
   assert.equal(info.json.active, false);
   assert.equal(info.json.payment_configured, false);
+  assert.equal(info.json.payment_provider, 'stripe');
+  assert.equal(info.json.benefits.length, 6);
+  assert.ok(info.json.conditions.renewal.length > 0);
+  assert.ok(info.json.conditions.cancellation.length > 0);
+  assert.ok(info.json.conditions.payment.length > 0);
+  assert.equal(info.json.subscription, null);
 
-  const activated = await api('/api/premium/activate', { method: 'POST', cookie });
-  assert.equal(activated.status, 200);
-  assert.equal(activated.json.premium.active, true);
-  assert.equal(activated.json.limits.favorites_limit, null);
-  const days = (new Date(activated.json.premium.until).getTime() - Date.now()) / 86400000;
-  assert.ok(days > 29 && days < 31, `durée Premium inattendue : ${days}`);
+  // Sans clés Stripe : le paiement n'est pas déclenché et aucune activation n'est simulée.
+  const checkout = await api('/api/premium/checkout', { method: 'POST', cookie });
+  assert.equal(checkout.status, 503);
+  assert.equal(checkout.json.code, 'PAYMENTS_NOT_CONFIGURED');
+  const portalNoSub = await api('/api/premium/portal', { method: 'POST', cookie });
+  assert.equal(portalNoSub.status, 503);
+  const activation = await api('/api/premium/activate', { method: 'POST', cookie });
+  assert.equal(activation.status, 410);
+  const cancel = await api('/api/premium/cancel', { method: 'POST', cookie });
+  assert.equal(cancel.status, 410);
+
+  const stillFree = await api('/api/me', { cookie });
+  assert.equal(stillFree.json.premium.active, false);
+  assert.equal(stillFree.json.premium.until, null);
+  assert.equal(stillFree.json.limits.likes_limit, 10);
+  assert.equal(stillFree.json.limits.likes_remaining, 10);
+  assert.equal(stillFree.json.limits.favorites_limit, 10);
+  assert.equal(stillFree.json.limits.ads_removed, false);
 
   const received = await api('/api/likes/received', { cookie });
-  assert.equal(received.json.premium, true);
+  assert.equal(received.json.premium, false);
 
-  const cancelled = await api('/api/premium/cancel', { method: 'POST', cookie });
-  assert.equal(cancelled.status, 200);
-  assert.equal(cancelled.json.premium.active, false);
-  assert.equal(cancelled.json.limits.favorites_limit, 10);
+  // Un abonnement expiré ne donne aucun avantage, même sans ligne Stripe.
+  run('UPDATE users SET premium_until = ? WHERE id = ?', [
+    new Date(Date.now() - 3600000).toISOString(),
+    me.res.json.user.id,
+  ]);
+  const expired = await api('/api/me', { cookie });
+  assert.equal(expired.json.premium.active, false);
+  assert.equal(expired.json.limits.favorites_limit, 10);
+
+  // Les routes Premium restent fermées aux visiteurs non connectés.
+  assert.equal((await api('/api/premium')).status, 401);
+  assert.equal((await api('/api/premium/checkout', { method: 'POST' })).status, 401);
+  assert.equal((await api('/api/premium/portal', { method: 'POST' })).status, 401);
+});
+
+test('likes : quota gratuit de 10 par 24 h, illimité en Premium', async () => {
+  const me = await register();
+  const targets = [];
+  for (let i = 0; i < 10; i += 1) {
+    const t = await register();
+    targets.push(t.res.json.user.id);
+    const like = await api(`/api/likes/${t.res.json.user.id}`, { method: 'POST', cookie: me.cookie });
+    assert.equal(like.status, 200);
+  }
+  const afterTen = await api('/api/me', { cookie: me.cookie });
+  assert.equal(afterTen.json.limits.likes_limit, 10);
+  assert.equal(afterTen.json.limits.likes_remaining, 0);
+
+  const extra = await register();
+  const extraId = extra.res.json.user.id;
+  const eleventh = await api(`/api/likes/${extraId}`, { method: 'POST', cookie: me.cookie });
+  assert.equal(eleventh.status, 403);
+  assert.equal(eleventh.json.code, 'PREMIUM_REQUIRED');
+  // Le like refusé n'est ni enregistré ni notifié.
+  const extraMe = await api('/api/me', { cookie: extra.cookie });
+  assert.equal(extraMe.json.stats.likes_received, 0);
+  const sent = await api('/api/likes/sent', { cookie: me.cookie });
+  assert.equal(sent.json.items.length, 10);
+  assert.equal(sent.json.likes_remaining, 0);
+
+  grantPremium(me.res.json.user.id);
+  const unlimited = await api(`/api/likes/${extraId}`, { method: 'POST', cookie: me.cookie });
+  assert.equal(unlimited.status, 200);
+  const premMe = await api('/api/me', { cookie: me.cookie });
+  assert.equal(premMe.json.limits.likes_limit, null);
+  assert.equal(premMe.json.limits.likes_remaining, null);
+  const sentPrem = await api('/api/likes/sent', { cookie: me.cookie });
+  assert.equal(sentPrem.json.likes_limit, null);
+  assert.equal(sentPrem.json.likes_remaining, null);
+});
+
+test('boosts de visibilité et publicité : protégés et vérifiés côté serveur', async () => {
+  const viewer = await register({ city: 'Lille' });
+  const boosted = await register({ city: 'Lille', gender: 'femme', looking_for: 'homme' });
+  const boostedId = boosted.res.json.user.id;
+
+  // Version gratuite : publicités affichées.
+  const freeAds = await api('/api/ads', { cookie: viewer.cookie });
+  assert.equal(freeAds.status, 200);
+  assert.equal(freeAds.json.ads_removed, false);
+  assert.ok(freeAds.json.ads.length > 0);
+  assert.equal(freeAds.json.ads.every((a) => a.sponsor && a.title && a.link), true);
+  assert.equal((await api('/api/ads')).status, 401);
+  assert.equal((await api('/api/boosts')).status, 401);
+
+  // Boost refusé aux membres gratuits.
+  const freeBoost = await api('/api/boosts', { method: 'POST', cookie: boosted.cookie, body: {} });
+  assert.equal(freeBoost.status, 403);
+  assert.equal(freeBoost.json.code, 'PREMIUM_REQUIRED');
+  const freeStatus = await api('/api/boosts', { cookie: boosted.cookie });
+  assert.equal(freeStatus.json.active_boost, null);
+  assert.equal(freeStatus.json.can_boost, false);
+
+  grantPremium(boostedId);
+  const status = await api('/api/boosts', { cookie: boosted.cookie });
+  assert.equal(status.json.can_boost, true);
+  assert.equal(status.json.duration_hours, 24);
+
+  const boost = await api('/api/boosts', { method: 'POST', cookie: boosted.cookie, body: {} });
+  assert.equal(boost.status, 201);
+  assert.ok(boost.json.active_boost && boost.json.active_boost.expires_at);
+  assert.equal(boost.json.can_boost, false);
+  const hours = (new Date(boost.json.active_boost.expires_at).getTime() - Date.now()) / 3600000;
+  assert.ok(hours > 23 && hours <= 24.1, `durée du boost inattendue : ${hours}`);
+
+  // Un seul boost actif à la fois.
+  const again = await api('/api/boosts', { method: 'POST', cookie: boosted.cookie, body: {} });
+  assert.equal(again.status, 409);
+  assert.equal(again.json.code, 'BOOST_ACTIVE');
+
+  // Expérience sans publicité en Premium.
+  const premAds = await api('/api/ads', { cookie: boosted.cookie });
+  assert.equal(premAds.status, 200);
+  assert.equal(premAds.json.ads_removed, true);
+  assert.deepEqual(premAds.json.ads, []);
+
+  // Le profil boosté passe en tête du deck et de la recherche.
+  const deck = await api('/api/deck', { cookie: viewer.cookie });
+  assert.equal(deck.status, 200);
+  assert.equal(deck.json.items[0].id, boostedId);
+  assert.equal(deck.json.items[0].boosted, true);
+  const members = await api('/api/members?city=Lille', { cookie: viewer.cookie });
+  assert.equal(members.status, 200);
+  assert.equal(members.json.items[0].id, boostedId);
+});
+
+test('Stripe : intégration préparée, webhooks signés et vérification des abonnements', async () => {
+  const me = await register();
+  const meId = me.res.json.user.id;
+  const { signWebhookPayload } = await import('../stripe.js');
+  const secret = 'whsec_secret_de_test_uniquement';
+  process.env.STRIPE_SECRET_KEY = 'sk_test_non_utilisee';
+  process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_non_utilisee';
+  process.env.STRIPE_WEBHOOK_SECRET = secret;
+
+  try {
+    const info = await api('/api/premium', { cookie: me.cookie });
+    assert.equal(info.json.payment_configured, true);
+    assert.equal(info.json.payment_provider, 'stripe');
+    assert.equal(info.json.active, false);
+
+    // Aucune activation directe possible, même avec Stripe configuré.
+    const direct = await api('/api/premium/activate', { method: 'POST', cookie: me.cookie });
+    assert.equal(direct.status, 410);
+
+    async function sendEvent(type, object, id, signature) {
+      const event = { id, type, data: { object } };
+      const raw = Buffer.from(JSON.stringify(event), 'utf8');
+      const res = await fetch(`${baseUrl}/api/stripe/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Stripe-Signature': signature === undefined ? signWebhookPayload(raw, secret) : signature,
+        },
+        body: raw,
+      });
+      return { status: res.status, json: await res.json() };
+    }
+
+    // Signature absente ou invalide : événement rejeté.
+    const unsigned = await sendEvent('customer.subscription.updated', { id: 'sub_x', status: 'active' }, 'evt_unsigned', '');
+    assert.equal(unsigned.status, 400);
+    assert.equal(unsigned.json.code, 'INVALID_SIGNATURE');
+    const forged = await sendEvent('customer.subscription.updated', { id: 'sub_x', status: 'active' }, 'evt_forged', 't=1,v1=deadbeef');
+    assert.equal(forged.status, 400);
+    const forgedOk = await api('/api/me', { cookie: me.cookie });
+    assert.equal(forgedOk.json.premium.active, false);
+
+    const periodEnd = Math.floor(Date.now() / 1000) + 30 * 86400;
+    const sub = (status, extra = {}) => ({
+      id: 'sub_test_unique',
+      customer: 'cus_test_unique',
+      status,
+      current_period_end: periodEnd,
+      cancel_at_period_end: false,
+      metadata: { user_id: String(meId) },
+      ...extra,
+    });
+
+    // checkout.session.completed seul ne déclenche jamais l’activation Premium.
+    const checkoutDone = await sendEvent(
+      'checkout.session.completed',
+      {
+        id: 'cs_test_1',
+        mode: 'subscription',
+        customer: 'cus_test_unique',
+        subscription: 'sub_test_unique',
+        metadata: { user_id: String(meId) },
+      },
+      'evt_checkout_1',
+    );
+    assert.equal(checkoutDone.status, 200);
+    assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, false);
+
+    // Abonnement actif confirmé par événement signé : avantages débloqués.
+    const activated = await sendEvent('customer.subscription.updated', sub('active'), 'evt_sub_active_1');
+    assert.equal(activated.status, 200);
+    const afterActive = await api('/api/me', { cookie: me.cookie });
+    assert.equal(afterActive.json.premium.active, true);
+    assert.equal(afterActive.json.premium.provider, 'stripe');
+    assert.equal(afterActive.json.limits.likes_limit, null);
+    assert.equal(afterActive.json.limits.favorites_limit, null);
+    assert.equal(afterActive.json.limits.ads_removed, true);
+    const premiumInfoNow = await api('/api/premium', { cookie: me.cookie });
+    assert.equal(premiumInfoNow.json.active, true);
+    assert.equal(premiumInfoNow.json.subscription.status, 'active');
+    assert.equal(premiumInfoNow.json.subscription.current_period_end,
+      new Date(periodEnd * 1000).toISOString());
+    assert.equal(premiumInfoNow.json.subscription.cancel_at_period_end, false);
+
+    // Rejeu du même événement : idempotent.
+    const replay = await sendEvent('customer.subscription.updated', sub('active'), 'evt_sub_active_1');
+    assert.equal(replay.status, 200);
+    assert.equal(replay.json.duplicate, true);
+
+    // Renouvellement (facture payée) : l’abonnement reste actif.
+    const invoiceOk = await sendEvent('invoice.paid', { id: 'in_test_ok', subscription: 'sub_test_unique' }, 'evt_invoice_ok');
+    assert.equal(invoiceOk.status, 200);
+    assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, true);
+
+    // Échec de paiement : avantages suspendus.
+    const failed = await sendEvent('invoice.payment_failed', { id: 'in_test_ko', subscription: 'sub_test_unique' }, 'evt_invoice_failed');
+    assert.equal(failed.status, 200);
+    assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, false);
+    const failedPremium = await api('/api/premium', { cookie: me.cookie });
+    assert.equal(failedPremium.json.active, false);
+    assert.equal(failedPremium.json.subscription.status, 'past_due');
+
+    // Nouvel événement actif : les avantages reviennent…
+    const back = await sendEvent('customer.subscription.updated', sub('active'), 'evt_sub_active_2');
+    assert.equal(back.status, 200);
+    assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, true);
+
+    // … puis l’abonnement supprimé (résiliation) retire définitivement Premium.
+    const deleted = await sendEvent('customer.subscription.deleted', { id: 'sub_test_unique' }, 'evt_sub_deleted');
+    assert.equal(deleted.status, 200);
+    const afterDeleted = await api('/api/me', { cookie: me.cookie });
+    assert.equal(afterDeleted.json.premium.active, false);
+    assert.equal(afterDeleted.json.premium.until, null);
+    assert.equal(afterDeleted.json.limits.likes_limit, 10);
+    assert.equal(afterDeleted.json.limits.favorites_limit, 10);
+    assert.equal(get('SELECT premium_until FROM users WHERE id = ?', [meId]).premium_until, null);
+
+    // Un événement non lié à un abonnement de la base ne donne aucun droit.
+    const orphan = await sendEvent('customer.subscription.updated', sub('active', { metadata: { user_id: '999999' } }), 'evt_orphan');
+    assert.equal(orphan.status, 200);
+    assert.equal(orphan.json.duplicate, false);
+    assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, false);
+
+    // Un compte gratuit ne peut pas accéder au portail sans abonnement enregistré.
+    const other = await register();
+    const portal = await api('/api/premium/portal', { method: 'POST', cookie: other.cookie });
+    assert.equal(portal.status, 400);
+    assert.equal(portal.json.code, 'NO_SUBSCRIPTION');
+  } finally {
+    delete process.env.STRIPE_SECRET_KEY;
+    delete process.env.STRIPE_PUBLISHABLE_KEY;
+    delete process.env.STRIPE_WEBHOOK_SECRET;
+  }
 });
 
 test('blocage : masque le profil, coupe le match et la messagerie', async () => {
@@ -820,8 +1081,7 @@ test('centre de notifications : like selon abonnement, match, message, compteur 
   assert.ok(freeC.json.unread >= 1);
 
   // Une fois Premium, le like devient nominatif (pseudonyme, photo, lien vers le profil).
-  const activated = await api('/api/premium/activate', { method: 'POST', cookie: c.cookie });
-  assert.equal(activated.status, 200);
+  grantPremium(c.res.json.user.id);
   const premC = await api('/api/notifications', { cookie: c.cookie });
   assert.equal(premC.json.premium, true);
   const namedLike = premC.json.items.find((n) => n.type === 'like');
