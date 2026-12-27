@@ -2343,3 +2343,83 @@ p {
 .action-item:disabled {
   opacity: 0.6;
 }
+
+/* ---------- Publicités (version gratuite uniquement) ---------- */
+.ad-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.ad-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.ad-item .ad-label {
+  flex: 0 0 auto;
+  font-size: 0.66rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #cfd3dc;
+}
+
+.ad-item .grow {
+  flex: 1 1 auto;
+}
+
+.ad-item a {
+  color: var(--gold);
+  white-space: nowrap;
+}
+
+/* ---------- Quota de likes et statut Premium ---------- */
+.quota-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #d9dce4;
+  font-size: 0.82rem;
+  margin-top: 6px;
+}
+
+.quota-note > span:first-child,
+.premium-lock > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.35;
+}
+
+.premium-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.chip-ok {
+  color: #b8f2cd;
+  border-color: rgba(120, 214, 156, 0.4);
+  background: rgba(120, 214, 156, 0.1);
+}
+
+.conditions-list li .tick {
+  color: var(--gold);
+}
