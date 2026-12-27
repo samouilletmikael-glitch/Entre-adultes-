@@ -546,6 +546,29 @@ test('Stripe : intégration préparée, webhooks signés et vérification des ab
     assert.equal(back.status, 200);
     assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, true);
 
+    // Compatibilité API Stripe récente : fin de période portée par les items, plus par la racine.
+    const itemsOnly = sub('active', {
+      current_period_end: undefined,
+      items: { data: [{ current_period_end: periodEnd }] },
+    });
+    const itemsActive = await sendEvent('customer.subscription.updated', itemsOnly, 'evt_sub_items_active');
+    assert.equal(itemsActive.status, 200);
+    const afterItems = await api('/api/me', { cookie: me.cookie });
+    assert.equal(afterItems.json.premium.active, true);
+    assert.equal(afterItems.json.premium.until, new Date(periodEnd * 1000).toISOString());
+
+    // Facture en échec dont l’abonnement est référencé sous parent.subscription_details.
+    const failedParent = await sendEvent(
+      'invoice.payment_failed',
+      { id: 'in_test_parent', parent: { subscription_details: { subscription: 'sub_test_unique' } } },
+      'evt_invoice_failed_parent',
+    );
+    assert.equal(failedParent.status, 200);
+    assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, false);
+    const restored = await sendEvent('customer.subscription.updated', itemsOnly, 'evt_sub_items_active_2');
+    assert.equal(restored.status, 200);
+    assert.equal((await api('/api/me', { cookie: me.cookie })).json.premium.active, true);
+
     // … puis l’abonnement supprimé (résiliation) retire définitivement Premium.
     const deleted = await sendEvent('customer.subscription.deleted', { id: 'sub_test_unique' }, 'evt_sub_deleted');
     assert.equal(deleted.status, 200);
