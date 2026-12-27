@@ -2,8 +2,7 @@ import { useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { api } from '../api.js';
 import { useAuth } from '../App.jsx';
-import { Alert } from '../ui.jsx';
-import { GENDER_LABELS, LOOKING_LABELS, RELATION_LABELS } from '../ui.jsx';
+import { Alert, GENDER_LABELS, LOOKING_LABELS, RELATION_LABELS } from '../ui.jsx';
 
 const PREFS = ['Sorties', 'Sport', 'Voyages', 'Culture', 'Cuisine', 'Nature', 'Musique', 'Animaux', 'Bien-être', 'Jeux'];
 
@@ -32,7 +31,7 @@ export default function Register() {
     relation_type: 'rencontre',
     city: '',
     bio: '',
-    prefs: [] as unknown as string[],
+    prefs: [],
     adult: false,
   });
   const [error, setError] = useState('');
