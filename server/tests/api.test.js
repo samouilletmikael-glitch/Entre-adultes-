@@ -790,3 +790,158 @@ test('messagerie : signaler ou bloquer un membre depuis une conversation', async
   const meA = await api('/api/me', { cookie: a.cookie });
   assert.equal(meA.json.stats.unread_messages, 0);
 });
+
+test('centre de notifications : like selon abonnement, match, message, compteur et lecture', async () => {
+  const a = await register();
+  const b = await register();
+  const c = await register();
+  const cId = c.res.json.user.id;
+
+  // Un like reçu prévient le membre, sans révéler l'auteur tant qu'il n'est pas Premium.
+  const like = await api(`/api/likes/${cId}`, { method: 'POST', cookie: a.cookie });
+  assert.equal(like.status, 200);
+
+  assert.equal((await api('/api/notifications')).status, 401);
+  assert.equal((await api('/api/notifications/read', { method: 'POST', body: {} })).status, 401);
+  assert.equal((await api('/api/notifications', { method: 'DELETE' })).status, 401);
+
+  const freeC = await api('/api/notifications', { cookie: c.cookie });
+  assert.equal(freeC.status, 200);
+  assert.equal(freeC.json.premium, false);
+  const lockedLike = freeC.json.items.find((n) => n.type === 'like');
+  assert.ok(lockedLike);
+  assert.equal(lockedLike.locked, true);
+  assert.equal(lockedLike.actor, null);
+  assert.equal(lockedLike.link, '/premium');
+  assert.equal(lockedLike.body.includes(a.payload.display_name), false);
+  assert.equal(lockedLike.body.includes(a.payload.email), false);
+  const cMe = await api('/api/me', { cookie: c.cookie });
+  assert.equal(cMe.json.stats.unread_notifications, freeC.json.unread);
+  assert.ok(freeC.json.unread >= 1);
+
+  // Une fois Premium, le like devient nominatif (pseudonyme, photo, lien vers le profil).
+  const activated = await api('/api/premium/activate', { method: 'POST', cookie: c.cookie });
+  assert.equal(activated.status, 200);
+  const premC = await api('/api/notifications', { cookie: c.cookie });
+  assert.equal(premC.json.premium, true);
+  const namedLike = premC.json.items.find((n) => n.type === 'like');
+  assert.equal(namedLike.locked, false);
+  assert.equal(namedLike.actor.id, a.res.json.user.id);
+  assert.equal(namedLike.actor.display_name, a.payload.display_name);
+  assert.equal(namedLike.link, `/membres/${a.res.json.user.id}`);
+
+  // Like réciproque entre deux membres gratuits : chacun reçoit une notification de Match.
+  await api(`/api/likes/${b.res.json.user.id}`, { method: 'POST', cookie: a.cookie });
+  const second = await api(`/api/likes/${a.res.json.user.id}`, { method: 'POST', cookie: b.cookie });
+  assert.equal(second.json.matched, true);
+  const convId = second.json.conversation_id;
+  assert.ok(convId);
+
+  const notifsA = await api('/api/notifications', { cookie: a.cookie });
+  const matchA = notifsA.json.items.find((n) => n.type === 'match');
+  assert.ok(matchA);
+  assert.equal(matchA.actor.id, b.res.json.user.id);
+  assert.equal(matchA.actor.avatar !== undefined, true);
+  assert.equal(matchA.body.includes(b.payload.display_name), true);
+  assert.equal(matchA.link, `/messages/${convId}`);
+  assert.equal(matchA.read, false);
+
+  const notifsB = await api('/api/notifications', { cookie: b.cookie });
+  const matchB = notifsB.json.items.find((n) => n.type === 'match' && n.actor.id === a.res.json.user.id);
+  assert.ok(matchB);
+  assert.equal(matchB.link, `/messages/${convId}`);
+
+  // Nouveau message : notification pour le destinataire, compteur +1, pas de doublon avant lecture.
+  const beforeB = await api('/api/notifications', { cookie: b.cookie });
+  const beforeUnread = beforeB.json.unread;
+  const m1 = await api(`/api/conversations/${convId}/messages`, { method: 'POST', cookie: a.cookie, body: { body: 'Premier message' } });
+  assert.equal(m1.status, 201);
+  const afterB1 = await api('/api/notifications', { cookie: b.cookie });
+  const msgNotif = afterB1.json.items.find((n) => n.type === 'message');
+  assert.ok(msgNotif);
+  assert.equal(msgNotif.actor.id, a.res.json.user.id);
+  assert.equal(msgNotif.link, `/messages/${convId}`);
+  assert.equal(afterB1.json.unread, beforeUnread + 1);
+
+  await api(`/api/conversations/${convId}/messages`, { method: 'POST', cookie: a.cookie, body: { body: 'Deuxième message' } });
+  const afterB2 = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(afterB2.json.items.filter((n) => n.type === 'message').length, 1);
+  assert.equal(afterB2.json.unread, afterB1.json.unread);
+
+  // Marquer une notification comme lue : une ligne marquée et compteur moins un.
+  const marked = await api('/api/notifications/read', { method: 'POST', cookie: b.cookie, body: { id: msgNotif.id } });
+  assert.equal(marked.status, 200);
+  assert.equal(marked.json.unread, afterB1.json.unread - 1);
+  const afterRead = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(afterRead.json.items.find((n) => n.id === msgNotif.id).read, true);
+  assert.equal(afterRead.json.items.find((n) => n.id === msgNotif.id).link, `/messages/${convId}`);
+
+  // Tout marquer comme lu : compteur à zéro côté page et côté /api/me.
+  const allRead = await api('/api/notifications/read', { method: 'POST', cookie: b.cookie, body: {} });
+  assert.equal(allRead.json.unread, 0);
+  const meB = await api('/api/me', { cookie: b.cookie });
+  assert.equal(meB.json.stats.unread_notifications, 0);
+  const zeroList = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(zeroList.json.items.every((n) => n.read), true);
+
+  // Un membre ne peut ni lire ni supprimer les notifications d'un autre.
+  const notifCId = namedLike.id;
+  const cross = await api(`/api/notifications/${notifCId}`, { method: 'DELETE', cookie: a.cookie });
+  assert.equal(cross.status, 200);
+  assert.equal(cross.json.deleted, 0);
+  await api('/api/notifications/read', { method: 'POST', cookie: a.cookie, body: { id: notifCId } });
+  const stillC = await api('/api/notifications', { cookie: c.cookie });
+  const keptC = stillC.json.items.find((n) => n.id === notifCId);
+  assert.ok(keptC);
+
+  // Suppression unitaire par le propriétaire.
+  const own = await api(`/api/notifications/${notifCId}`, { method: 'DELETE', cookie: c.cookie });
+  assert.equal(own.json.deleted, 1);
+  const afterDelC = await api('/api/notifications', { cookie: c.cookie });
+  assert.equal(afterDelC.json.items.some((n) => n.id === notifCId), false);
+
+  // Suppression de toutes ses notifications : la conversation n'est pas touchée.
+  const clearB = await api('/api/notifications', { method: 'DELETE', cookie: b.cookie });
+  assert.equal(clearB.status, 200);
+  assert.equal(clearB.json.unread, 0);
+  const emptyB = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(emptyB.json.items.length, 0);
+  assert.equal((await api(`/api/conversations/${convId}/messages`, { cookie: b.cookie })).status, 200);
+});
+
+test('notifications : confidentialité des données privées et nettoyage au blocage', async () => {
+  const a = await register();
+  const b = await register();
+  const aId = a.res.json.user.id;
+  const bId = b.res.json.user.id;
+
+  await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  await api(`/api/likes/${aId}`, { method: 'POST', cookie: b.cookie });
+  const threads = await api('/api/messages', { cookie: a.cookie });
+  const convId = threads.json.items[0].id;
+  await api(`/api/conversations/${convId}/messages`, { method: 'POST', cookie: a.cookie, body: { body: 'Coucou' } });
+
+  const beforeB = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(beforeB.json.items.some((n) => n.type === 'message'), true);
+  assert.equal(beforeB.json.items.some((n) => n.type === 'match'), true);
+  // Aucune notification ne révèle l'adresse e-mail ou le mot de passe de l'autre membre.
+  assert.equal(beforeB.json.items.some((n) => n.body.includes(a.payload.email)), false);
+  assert.equal(beforeB.json.items.some((n) => n.body.includes(a.payload.password)), false);
+  assert.equal(JSON.stringify(beforeB.json).includes('password_hash'), false);
+
+  // Bloquer un membre retire ses alertes (like, match, message) de la liste et du compteur.
+  const blocked = await api(`/api/blocks/${aId}`, { method: 'POST', cookie: b.cookie, body: {} });
+  assert.equal(blocked.status, 200);
+  const afterB = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(afterB.json.items.some((n) => n.actor && n.actor.id === aId), false);
+  assert.equal(afterB.json.items.some((n) => ['like', 'match', 'message'].includes(n.type)), false);
+  const meB = await api('/api/me', { cookie: b.cookie });
+  assert.equal(meB.json.stats.unread_notifications, afterB.json.unread);
+
+  // Un membre bloqué n'est pas notifié des likes qu'il ne peut plus recevoir, et un tiers ne voit rien.
+  const c = await register();
+  const cNotifs = await api('/api/notifications', { cookie: c.cookie });
+  assert.equal(cNotifs.json.items.length, 1);
+  assert.equal(cNotifs.json.items[0].type, 'system');
+  assert.equal(cNotifs.json.items.some((n) => n.actor_id !== undefined), false);
+});
