@@ -5,8 +5,8 @@ import {
   IconBell,
   IconChat,
   IconHeart,
-  IconSearch,
-  IconStar,
+  IconMatch,
+  IconSpark,
   IconUser,
 } from './icons.jsx';
 
@@ -52,10 +52,10 @@ export function PageHead({ title, subtitle, back, right }) {
 export function BottomNav({ stats, user }) {
   const unread = (stats?.unread_messages || 0) + (stats?.unread_notifications || 0);
   const items = [
-    { to: '/decouvrir', label: 'Découvrir', icon: <IconSearch size={22} />, end: true },
+    { to: '/decouvrir', label: 'Découvrir', icon: <IconSpark size={22} />, end: true },
+    { to: '/matchs', label: 'Matchs', icon: <IconMatch size={22} />, badge: stats?.matches || 0 },
     { to: '/likes', label: 'Likes', icon: <IconHeart size={22} />, badge: stats?.likes_received || 0 },
     { to: '/messages', label: 'Messages', icon: <IconChat size={22} />, badge: stats?.unread_messages || 0 },
-    { to: '/favoris', label: 'Favoris', icon: <IconStar size={22} /> },
     { to: '/profil', label: 'Profil', icon: <IconUser size={22} />, avatar: user?.avatar },
   ];
   return (
