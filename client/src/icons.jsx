@@ -176,3 +176,8 @@ export const IconTrash = (p) => (
     <path d="M10.4 10.6v5.2M13.6 10.6v5.2" />
   </Svg>
 );
+export const IconCheck = (p) => (
+  <Svg {...p}>
+    <path d="M5 12.6l4.3 4.2L19 6.8" />
+  </Svg>
+);
