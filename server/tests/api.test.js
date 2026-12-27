@@ -376,3 +376,244 @@ test('requête JSON exigée et origine externe refusée', async () => {
   });
   assert.equal(wrongType.status, 415);
 });
+
+test('like unique : un second like sur le même profil est refusé sans doublon', async () => {
+  const a = await register({ display_name: 'LikerUniqueA' });
+  const b = await register({ display_name: 'LikerUniqueB' });
+  const aId = a.res.json.user.id;
+  const bId = b.res.json.user.id;
+
+  const first = await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  assert.equal(first.status, 200);
+  assert.equal(first.json.liked, true);
+
+  const second = await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  assert.equal(second.status, 409);
+  assert.equal(second.json.code, 'ALREADY_LIKED');
+  assert.equal(second.json.liked, true);
+  assert.equal(second.json.matched, false);
+
+  const row = get('SELECT COUNT(*) AS n FROM likes WHERE from_id = ? AND to_id = ?', [aId, bId]);
+  assert.equal(Number(row.n), 1);
+
+  const notifs = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(notifs.json.items.filter((n) => n.type === 'like').length, 1);
+
+  // Auto-like refusé, membre inconnu refusé.
+  const self = await api(`/api/likes/${aId}`, { method: 'POST', cookie: a.cookie });
+  assert.equal(self.status, 400);
+  const ghost = await api('/api/likes/999999', { method: 'POST', cookie: a.cookie });
+  assert.equal(ghost.status, 404);
+});
+
+test('passer un profil : sort du deck et de la recherche, réversible', async () => {
+  const a = await register({ display_name: 'DeckA' });
+  const b = await register({ display_name: 'DeckB' });
+  const c = await register({ display_name: 'DeckC' });
+  const bId = b.res.json.user.id;
+  const cId = c.res.json.user.id;
+
+  const deck1 = await api('/api/deck', { cookie: a.cookie });
+  assert.equal(deck1.status, 200);
+  const ids1 = deck1.json.items.map((m) => m.id);
+  assert.equal(ids1.includes(bId), true);
+  assert.equal(ids1.includes(cId), true);
+  assert.equal(JSON.stringify(deck1.json).includes('@exemple.fr'), false);
+
+  const pass = await api(`/api/passes/${bId}`, { method: 'POST', cookie: a.cookie, body: {} });
+  assert.equal(pass.status, 200);
+  assert.equal(pass.json.passed, true);
+  const passAgain = await api(`/api/passes/${bId}`, { method: 'POST', cookie: a.cookie, body: {} });
+  assert.equal(passAgain.status, 200);
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM passes WHERE from_id = ? AND to_id = ?', [a.res.json.user.id, bId]).n), 1);
+
+  const deck2 = await api('/api/deck', { cookie: a.cookie });
+  assert.equal(deck2.json.items.some((m) => m.id === bId), false);
+  assert.equal(deck2.json.items.some((m) => m.id === cId), true);
+  assert.equal(deck2.json.passed_count, 1);
+
+  const hidden = await api('/api/members?exclude_seen=1&per_page=24', { cookie: a.cookie });
+  assert.equal(hidden.json.items.some((m) => m.id === bId), false);
+  assert.equal(hidden.json.items.some((m) => m.id === cId), true);
+  const searchB = await api('/api/members?q=DeckB', { cookie: a.cookie });
+  assert.equal(searchB.json.items[0].passed, true);
+
+  // Passer un profil déjà liké est refusé : il faut d'abord retirer son like.
+  await api(`/api/likes/${cId}`, { method: 'POST', cookie: a.cookie });
+  const passLiked = await api(`/api/passes/${cId}`, { method: 'POST', cookie: a.cookie, body: {} });
+  assert.equal(passLiked.status, 409);
+  assert.equal(passLiked.json.code, 'ALREADY_LIKED');
+
+  // Liker un profil passé le fait sortir des profils passés.
+  const like = await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  assert.equal(like.status, 200);
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM passes WHERE from_id = ? AND to_id = ?', [a.res.json.user.id, bId]).n), 0);
+
+  // Annulation : retrait d'un passe et réinitialisation complète.
+  await api(`/api/passes/${cId}`, { method: 'POST', cookie: a.cookie, body: {} });
+  await api(`/api/passes/${cId}`, { method: 'DELETE', cookie: a.cookie });
+  const deck3 = await api('/api/deck', { cookie: a.cookie });
+  assert.equal(deck3.json.items.some((m) => m.id === cId), true);
+  await api(`/api/passes/${bId}`, { method: 'POST', cookie: a.cookie, body: {} });
+  const reset = await api('/api/passes', { method: 'DELETE', cookie: a.cookie });
+  assert.equal(reset.status, 200);
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM passes WHERE from_id = ?', [a.res.json.user.id]).n), 0);
+});
+
+test('match automatique : like réciproque, création unique et page Mes Matchs', async () => {
+  const a = await register({ display_name: 'MatchAlice' });
+  const b = await register({ display_name: 'MatchBruno' });
+  const aId = a.res.json.user.id;
+  const bId = b.res.json.user.id;
+  await api('/api/me/photos', { method: 'POST', cookie: b.cookie, body: { image: PNG_1PX } });
+
+  const oneWay = await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  assert.equal(oneWay.json.matched, false);
+  assert.equal(oneWay.json.conversation_id, null);
+  const before = await api('/api/matches', { cookie: a.cookie });
+  assert.equal(before.json.items.length, 0);
+  const beforeB = await api('/api/matches', { cookie: b.cookie });
+  assert.equal(beforeB.json.items.length, 0);
+
+  const back = await api(`/api/likes/${aId}`, { method: 'POST', cookie: b.cookie });
+  assert.equal(back.status, 200);
+  assert.equal(back.json.matched, true);
+  assert.ok(Number.isInteger(back.json.conversation_id) && back.json.conversation_id > 0);
+
+  const again = await api(`/api/likes/${aId}`, { method: 'POST', cookie: b.cookie });
+  assert.equal(again.status, 409);
+  assert.equal(again.json.matched, true);
+  assert.equal(again.json.conversation_id, back.json.conversation_id);
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM matches').n), 1);
+
+  const listA = await api('/api/matches', { cookie: a.cookie });
+  assert.equal(listA.status, 200);
+  assert.equal(listA.json.count, 1);
+  assert.equal(listA.json.items.length, 1);
+  const entry = listA.json.items[0];
+  assert.equal(entry.id, bId);
+  assert.equal(entry.display_name, 'MatchBruno');
+  assert.equal(entry.matched, true);
+  assert.equal(typeof entry.matched_at, 'string');
+  assert.equal(entry.conversation_id, back.json.conversation_id);
+  assert.equal(entry.avatar, entry.photos[0]);
+  assert.ok(entry.avatar, 'photo de profil attendue dans Mes Matchs');
+  assert.equal(JSON.stringify(listA.json).includes('@exemple.fr'), false);
+  assert.equal(JSON.stringify(listA.json).includes('password_hash'), false);
+  assert.equal('birth_date' in entry, false);
+
+  const listB = await api('/api/matches', { cookie: b.cookie });
+  assert.equal(listB.json.items[0].id, aId);
+  assert.equal(listB.json.items[0].display_name, 'MatchAlice');
+
+  const me = await api('/api/me', { cookie: a.cookie });
+  assert.equal(me.json.stats.matches, 1);
+
+  const notifs = await api('/api/notifications', { cookie: a.cookie });
+  const notifMatch = notifs.json.items.find((n) => n.type === 'match');
+  assert.ok(notifMatch);
+  assert.equal(notifMatch.link, `/messages/${back.json.conversation_id}`);
+});
+
+test('retrait d’un match : likes supprimés, conversation fermée, blocage depuis le match', async () => {
+  const a = await register({ display_name: 'RetraitA' });
+  const b = await register({ display_name: 'RetraitB' });
+  const c = await register({ display_name: 'RetraitC' });
+  const aId = a.res.json.user.id;
+  const bId = b.res.json.user.id;
+
+  await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  const matched = await api(`/api/likes/${aId}`, { method: 'POST', cookie: b.cookie });
+  const conversationId = matched.json.conversation_id;
+  await api(`/api/conversations/${conversationId}/messages`, { method: 'POST', cookie: a.cookie, body: { body: 'Bonjour !' } });
+
+  const removed = await api(`/api/matches/${bId}`, { method: 'DELETE', cookie: a.cookie });
+  assert.equal(removed.status, 200);
+  assert.equal(removed.json.matched, false);
+
+  const listA = await api('/api/matches', { cookie: a.cookie });
+  assert.equal(listA.json.items.length, 0);
+  const listB = await api('/api/matches', { cookie: b.cookie });
+  assert.equal(listB.json.items.length, 0);
+  const threadsA = await api('/api/messages', { cookie: a.cookie });
+  assert.equal(threadsA.json.items.length, 0);
+  const threadsB = await api('/api/messages', { cookie: b.cookie });
+  assert.equal(threadsB.json.items.length, 0);
+  const closed = await api(`/api/conversations/${conversationId}/messages`, { cookie: a.cookie });
+  assert.equal(closed.status, 404);
+  const writeClosed = await api(`/api/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { body: 'Après retrait' },
+  });
+  assert.equal(writeClosed.status, 404);
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM likes WHERE from_id = ? AND to_id = ?', [aId, bId]).n), 0);
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM likes WHERE from_id = ? AND to_id = ?', [bId, aId]).n), 1);
+  const me = await api('/api/me', { cookie: a.cookie });
+  assert.equal(me.json.stats.matches, 0);
+
+  // Un membre sans match ne peut pas retirer le match d'autrui ni un match inexistant.
+  const notMine = await api(`/api/matches/${bId}`, { method: 'DELETE', cookie: c.cookie });
+  assert.equal(notMine.status, 404);
+  const self = await api(`/api/matches/${aId}`, { method: 'DELETE', cookie: a.cookie });
+  assert.equal(self.status, 400);
+  const bad = await api('/api/matches/abc', { method: 'DELETE', cookie: a.cookie });
+  assert.equal(bad.status, 400);
+
+  // Nouveau like réciproque : un nouveau match est créé et la conversation rouvre.
+  const relike = await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  assert.equal(relike.status, 200);
+  assert.equal(relike.json.matched, true);
+  assert.ok(Number.isInteger(relike.json.conversation_id));
+
+  // Bloquer un membre depuis un match coupe le match et la messagerie des deux côtés.
+  const blocked = await api(`/api/blocks/${aId}`, { method: 'POST', cookie: b.cookie, body: {} });
+  assert.equal(blocked.status, 200);
+  const afterBlockA = await api('/api/matches', { cookie: a.cookie });
+  assert.equal(afterBlockA.json.items.length, 0);
+  const afterBlockB = await api('/api/matches', { cookie: b.cookie });
+  assert.equal(afterBlockB.json.items.length, 0);
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM matches').n), 0);
+  const deckB = await api('/api/deck', { cookie: b.cookie });
+  assert.equal(deckB.json.items.some((m) => m.id === aId), false);
+
+  // Signaler un membre reste possible avec un motif valide.
+  const d = await register({ display_name: 'Signalé' });
+  await api(`/api/likes/${d.res.json.user.id}`, { method: 'POST', cookie: c.cookie });
+  await api(`/api/likes/${c.res.json.user.id}`, { method: 'POST', cookie: d.cookie });
+  const report = await api('/api/reports', {
+    method: 'POST',
+    cookie: c.cookie,
+    body: { target_id: d.res.json.user.id, reason: 'Comportement déplacé', details: 'Messages insistants.' },
+  });
+  assert.equal(report.status, 201);
+  const row = get('SELECT * FROM reports WHERE reporter_id = ? AND target_id = ?', [c.res.json.user.id, d.res.json.user.id]);
+  assert.equal(row.reason, 'Comportement déplacé');
+});
+
+test('confidentialité : deck, passes et matchs réservés aux membres connectés', async () => {
+  const { cookie } = await register({ display_name: 'AuthCheck' });
+  const checks = [
+    ['GET', '/api/deck'],
+    ['GET', '/api/matches'],
+    ['POST', '/api/passes/1'],
+    ['DELETE', '/api/passes/1'],
+    ['DELETE', '/api/passes'],
+    ['DELETE', '/api/matches/1'],
+    ['POST', '/api/likes/1'],
+    ['DELETE', '/api/likes/1'],
+    ['POST', '/api/blocks/1'],
+    ['POST', '/api/reports'],
+  ];
+  for (const [method, pathname] of checks) {
+    const res = await api(pathname, { method, body: method === 'GET' || method === 'DELETE' ? undefined : {} });
+    assert.equal(res.status, 401, `${method} ${pathname} doit exiger une session`);
+  }
+  // Avec session, aucun e-mail d'un autre membre ne fuit dans le deck ou les matchs.
+  const deck = await api('/api/deck', { cookie });
+  assert.equal(deck.status, 200);
+  assert.equal(JSON.stringify(deck.json).includes('@exemple.fr'), false);
+  const matches = await api('/api/matches', { cookie });
+  assert.equal(matches.status, 200);
+  assert.equal(JSON.stringify(matches.json).includes('@exemple.fr'), false);
+});
