@@ -14,27 +14,78 @@ import {
   userFromRequest,
   verifyPassword,
 } from './auth.js';
+import {
+  createCheckoutSession,
+  createPortalSession,
+  stripeConfig,
+  StripeError,
+  verifyWebhookSignature,
+} from './stripe.js';
 
 export const PREMIUM_PRICE_CENTS = 999;
 export const FREE_FAVORITES_LIMIT = 10;
+export const FREE_LIKES_PER_DAY = 10;
+export const LIKE_WINDOW_MS = 24 * 3600_000;
+export const BOOST_DURATION_HOURS = 24;
+export const BOOST_COOLDOWN_HOURS = 24;
 export const MAX_PHOTOS = 6;
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
 const PER_PAGE = 12;
 
 const PREMIUM_BENEFITS = [
-  'Voir la liste complète des membres qui vous ont liké',
-  'Filtres avancés : type de rencontre, centres d’intérêt, tri par affinité',
+  'Likes illimités (la version gratuite permet 10 likes par 24 h)',
+  'Liste complète des personnes qui aiment votre profil (floutée en version gratuite)',
+  'Filtres de recherche avancés : type de rencontre, centres d’intérêt, tri par affinité',
+  'Boosts de visibilité : votre profil passe en tête du deck et des recherches (24 h par boost, une fois toutes les 24 h)',
+  'Expérience sans publicité',
   'Favoris illimités (10 maximum en version gratuite)',
-  'Mise en avant de votre profil dans les résultats de recherche',
   'Badge Premium visible sur votre profil',
 ];
 
+const PREMIUM_CONDITIONS = {
+  summary: 'Abonnement mensuel Entre adultes Premium à 9,99 € TTC, sans engagement.',
+  price: '9,99 € par mois, toutes taxes comprises.',
+  renewal: 'Renouvellement automatique chaque mois à la date anniversaire, jusqu’à résiliation.',
+  cancellation:
+    'Résiliation possible à tout moment depuis la page Premium (portail de facturation Stripe) : les avantages restent actifs jusqu’à la fin de la période déjà payée, puis ne sont pas renouvelés et aucun nouveau prélèvement n’a lieu.',
+  activation:
+    'L’abonnement n’est activé qu’après un paiement réel confirmé par un webhook signé de Stripe. Sans configuration Stripe, aucun paiement n’est déclenché et aucune activation n’est simulée.',
+  payment:
+    'Paiement sécurisé par carte bancaire via Stripe ; aucune donnée bancaire n’est stockée par Entre adultes.',
+  free:
+    'La version gratuite conserve les fonctions essentielles : profil, recherche, likes (10 par 24 h), matchs, messagerie privée, favoris (10) et notifications.',
+};
+
+// Seuls ces statuts Stripe donnent droit aux avantages payants.
+const ACTIVE_SUB_STATUSES = new Set(['active', 'trialing']);
+
+function subscriptionFor(userId) {
+  return get('SELECT * FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1', [userId]) || null;
+}
+
+/** Vérifie l'abonnement : date de fin valide ET, si un abonnement est enregistré, statut Stripe actif. */
 function isPremium(user) {
-  return Boolean(user?.premium_until) && new Date(user.premium_until).getTime() > Date.now();
+  if (!user?.premium_until || new Date(user.premium_until).getTime() <= Date.now()) return false;
+  const sub = subscriptionFor(user.id);
+  if (!sub) return true; // profils de démonstration (badge), sans abonnement enregistré
+  return ACTIVE_SUB_STATUSES.has(String(sub.status || ''));
+}
+
+function likesUsedInWindow(userId) {
+  const since = new Date(Date.now() - LIKE_WINDOW_MS).toISOString();
+  return Number(get('SELECT COUNT(*) AS n FROM like_log WHERE from_id = ? AND created_at > ?', [userId, since])?.n ?? 0);
+}
+
+function likesRemaining(user) {
+  if (isPremium(user)) return null;
+  return Math.max(0, FREE_LIKES_PER_DAY - likesUsedInWindow(user.id));
 }
 
 function premiumInfo(user) {
   const active = isPremium(user);
+  const cfg = stripeConfig();
+  const sub = subscriptionFor(user.id);
+  const stripeSub = sub && sub.payment_provider === 'stripe' ? sub : null;
   return {
     active,
     until: active ? user.premium_until : null,
@@ -42,12 +93,161 @@ function premiumInfo(user) {
     price_label: '9,99 €',
     currency: 'EUR',
     period: 'mois',
-    payment_configured: false,
-    payment_provider: null,
-    payment_note:
-      "Aucun paiement réel n'est configuré pour le moment : l'activation Premium est une simulation de démonstration, sans carte bancaire ni prélèvement.",
+    payment_configured: cfg.configured,
+    payment_provider: 'stripe',
+    payment_mode: cfg.configured ? cfg.mode : null,
+    publishable_key: cfg.publishableKey,
+    payment_note: cfg.configured
+      ? 'Paiement géré par Stripe. L’abonnement n’est activé qu’après confirmation signée par Stripe (webhook) ; aucune activation n’est possible sans paiement.'
+      : 'Intégration Stripe préparée mais non configurée : aucun paiement réel n’est déclenché et aucune activation Premium n’est simulée pour le moment.',
     benefits: PREMIUM_BENEFITS,
+    conditions: PREMIUM_CONDITIONS,
+    subscription: stripeSub
+      ? {
+          status: stripeSub.status,
+          current_period_end: stripeSub.current_period_end || user.premium_until || null,
+          cancel_at_period_end: Boolean(stripeSub.cancel_at_period_end),
+        }
+      : null,
+    cancel_at_period_end: Boolean(stripeSub?.cancel_at_period_end),
   };
+}
+
+/* ----------------------- Traitement des événements Stripe ---------------------- */
+
+function subscriptionRowByProvider(providerSubscriptionId) {
+  if (!providerSubscriptionId) return null;
+  return (
+    get('SELECT * FROM subscriptions WHERE provider_subscription_id = ? ORDER BY id DESC LIMIT 1', [
+      providerSubscriptionId,
+    ]) || null
+  );
+}
+
+function ensureStripeSubscriptionRow({ userId, customerId, subscriptionId }) {
+  const existing = subscriptionRowByProvider(subscriptionId);
+  if (existing) return existing;
+  const now = nowIso();
+  const id = run(
+    `INSERT INTO subscriptions (user_id, plan, price_cents, currency, status, payment_provider, provider_customer_id, provider_subscription_id, started_at, ends_at, updated_at)
+     VALUES (?, 'monthly', ?, 'EUR', 'pending', 'stripe', ?, ?, ?, ?, ?)`,
+    [userId, PREMIUM_PRICE_CENTS, customerId || null, subscriptionId || null, now, now, now],
+  ).id;
+  return get('SELECT * FROM subscriptions WHERE id = ?', [id]);
+}
+
+function userIdForStripeObject(obj) {
+  const fromMeta = Number(obj?.metadata?.user_id);
+  if (Number.isInteger(fromMeta) && fromMeta > 0) return fromMeta;
+  const ref = Number(obj?.client_reference_id);
+  if (Number.isInteger(ref) && ref > 0) return ref;
+  const row = subscriptionRowByProvider(obj?.subscription || obj?.id);
+  if (row) return row.user_id;
+  if (obj?.customer) {
+    const byCustomer = get('SELECT user_id FROM subscriptions WHERE provider_customer_id = ? ORDER BY id DESC LIMIT 1', [
+      obj.customer,
+    ]);
+    if (byCustomer) return byCustomer.user_id;
+  }
+  return null;
+}
+
+/**
+ * Applique un événement Stripe déjà vérifié. Idempotent (chaque événement n'est
+ * traité qu'une fois) et ne s'appuie jamais sur une décision du navigateur.
+ */
+function applyStripeEvent(event) {
+  const obj = event?.data?.object || {};
+  const type = String(event?.type || '');
+  const eventId = String(event?.id || '');
+  if (!eventId) return { ok: false, duplicate: false };
+  if (get('SELECT id FROM stripe_events WHERE id = ?', [eventId])) return { ok: true, duplicate: true };
+
+  const toIsoFromUnix = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : null;
+  };
+  let userId = null;
+
+  if (type === 'checkout.session.completed') {
+    if (obj.mode === 'subscription') {
+      userId = userIdForStripeObject(obj);
+      if (userId && get('SELECT 1 AS x FROM users WHERE id = ?', [userId])) {
+        const row = ensureStripeSubscriptionRow({
+          userId,
+          customerId: obj.customer,
+          subscriptionId: obj.subscription,
+        });
+        run(
+          'UPDATE subscriptions SET provider_customer_id = ?, provider_subscription_id = ?, status = ?, updated_at = ? WHERE id = ?',
+          [obj.customer || row.provider_customer_id, obj.subscription || row.provider_subscription_id, 'checkout_completed', nowIso(), row.id],
+        );
+      }
+      // Aucune activation ici : seul customer.subscription.created/updated avec un statut actif active Premium.
+    }
+  } else if (type === 'customer.subscription.created' || type === 'customer.subscription.updated') {
+    const status = String(obj.status || 'incomplete');
+    userId = userIdForStripeObject(obj);
+    if (userId && get('SELECT 1 AS x FROM users WHERE id = ?', [userId])) {
+      const row = ensureStripeSubscriptionRow({ userId, customerId: obj.customer, subscriptionId: obj.id });
+      const endIso = toIsoFromUnix(obj.current_period_end);
+      const active = ACTIVE_SUB_STATUSES.has(status);
+      run(
+        `UPDATE subscriptions
+            SET status = ?, provider_customer_id = ?, provider_subscription_id = ?, current_period_end = ?,
+                cancel_at_period_end = ?, ends_at = ?, updated_at = ?
+          WHERE id = ?`,
+        [
+          status,
+          obj.customer || row.provider_customer_id,
+          obj.id,
+          endIso || row.current_period_end || null,
+          obj.cancel_at_period_end ? 1 : 0,
+          endIso || row.ends_at,
+          nowIso(),
+          row.id,
+        ],
+      );
+      // Avantages accordés uniquement si l'abonnement Stripe est réellement actif (ou en essai).
+      const premiumUntil = active ? endIso || row.current_period_end || null : null;
+      run('UPDATE users SET premium_until = ? WHERE id = ?', [premiumUntil, userId]);
+      if (active && premiumUntil && row.status !== status) {
+        notify(
+          userId,
+          'premium',
+          null,
+          'Votre abonnement Entre adultes Premium est actif. Merci de votre confiance !',
+          '/premium',
+        );
+      }
+    }
+  } else if (type === 'invoice.payment_failed') {
+    const row = subscriptionRowByProvider(obj.subscription);
+    if (row) {
+      userId = row.user_id;
+      const subRow = get('SELECT 1 AS x FROM users WHERE id = ?', [userId]);
+      if (subRow) {
+        // Statut non actif : les avantages sont suspendus jusqu'au paiement.
+        run("UPDATE subscriptions SET status = 'past_due', updated_at = ? WHERE id = ?", [nowIso(), row.id]);
+      }
+    }
+  } else if (type === 'customer.subscription.deleted') {
+    const row = subscriptionRowByProvider(obj.id);
+    userId = row?.user_id ?? userIdForStripeObject(obj);
+    if (row) {
+      run("UPDATE subscriptions SET status = 'canceled', cancel_at_period_end = 0, updated_at = ? WHERE id = ?", [
+        nowIso(),
+        row.id,
+      ]);
+    }
+    if (userId && get('SELECT 1 AS x FROM users WHERE id = ?', [userId])) {
+      run('UPDATE users SET premium_until = NULL WHERE id = ?', [userId]);
+      notify(userId, 'premium', null, 'Votre abonnement Premium est terminé. Vous repassez sur la version gratuite.', '/premium');
+    }
+  }
+
+  run('INSERT OR IGNORE INTO stripe_events (id, type, processed_at) VALUES (?, ?, ?)', [eventId, type, nowIso()]);
+  return { ok: true, duplicate: false, type, user_id: userId };
 }
 
 function parsePrefs(value) {
@@ -100,7 +300,10 @@ function viewerState(me) {
     ...all('SELECT blocked_id FROM blocks WHERE blocker_id = ?', [me.id]).map((r) => r.blocked_id),
     ...all('SELECT blocker_id FROM blocks WHERE blocked_id = ?', [me.id]).map((r) => r.blocker_id),
   ]);
-  return { liked, likedMe, favorites, blocked, passed };
+  const boosted = new Set(
+    all('SELECT DISTINCT user_id FROM boosts WHERE expires_at > ?', [nowIso()]).map((r) => r.user_id),
+  );
+  return { liked, likedMe, favorites, blocked, passed, boosted };
 }
 
 function isBlockedBetween(a, b) {
@@ -260,6 +463,10 @@ function mePayload(user) {
     },
     limits: {
       favorites_limit: isPremium(user) ? null : FREE_FAVORITES_LIMIT,
+      likes_limit: isPremium(user) ? null : FREE_LIKES_PER_DAY,
+      likes_window_hours: 24,
+      likes_remaining: likesRemaining(user),
+      ads_removed: isPremium(user),
       max_photos: MAX_PHOTOS,
     },
     premium: premiumInfo(user),
@@ -274,7 +481,15 @@ export function createApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '4mb' }));
+  // Le corps brut est conservé pour vérifier la signature des webhooks Stripe.
+  app.use(
+    express.json({
+      limit: '4mb',
+      verify: (req, _res, buf) => {
+        req.rawBody = buf;
+      },
+    }),
+  );
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -588,7 +803,14 @@ export function createApp() {
       if (row.city.toLowerCase() === me.city.toLowerCase()) s += 1;
       return s;
     };
+    const boostedSet = new Set(
+      all('SELECT DISTINCT user_id FROM boosts WHERE expires_at > ?', [nowIso()]).map((r) => r.user_id),
+    );
     rows.sort((a, b) => {
+      // Boost de visibilité : les profils boostés passent en tête, puis les Premium.
+      const ba = boostedSet.has(a.id) ? 1 : 0;
+      const bb = boostedSet.has(b.id) ? 1 : 0;
+      if (bb !== ba) return bb - ba;
       const pa = isPremium(a) ? 1 : 0;
       const pb = isPremium(b) ? 1 : 0;
       if (pb !== pa) return pb - pa;
@@ -664,7 +886,23 @@ export function createApp() {
         conversation_id: isMatched ? conversationIdFor(me.id, target.id) : null,
       });
     }
+    // Quota gratuit : 10 likes par fenêtre glissante de 24 h ; illimité en Premium.
+    if (!isPremium(me)) {
+      const used = likesUsedInWindow(me.id);
+      if (used >= FREE_LIKES_PER_DAY) {
+        const oldest = get('SELECT created_at FROM like_log WHERE from_id = ? ORDER BY created_at ASC LIMIT 1', [me.id]);
+        const retryAt = oldest ? new Date(new Date(oldest.created_at).getTime() + LIKE_WINDOW_MS).toISOString() : null;
+        return safeJson(res, 403, {
+          error: `La version gratuite permet ${FREE_LIKES_PER_DAY} likes par 24 h. Passez à Premium pour des likes illimités.`,
+          code: 'PREMIUM_REQUIRED',
+          likes_limit: FREE_LIKES_PER_DAY,
+          likes_remaining: 0,
+          next_available_at: retryAt,
+        });
+      }
+    }
     run('INSERT INTO likes (from_id, to_id, created_at) VALUES (?, ?, ?)', [me.id, target.id, nowIso()]);
+    run('INSERT INTO like_log (from_id, to_id, created_at) VALUES (?, ?, ?)', [me.id, target.id, nowIso()]);
     run('DELETE FROM passes WHERE from_id = ? AND to_id = ?', [me.id, target.id]);
     notify(target.id, 'like', me.id, `${me.display_name} vous a envoyé un like.`, `/membres/${me.id}`);
     let matched = false;
@@ -705,9 +943,9 @@ export function createApp() {
           AND NOT EXISTS (SELECT 1 FROM likes l WHERE l.from_id = ? AND l.to_id = u.id)
           AND NOT EXISTS (SELECT 1 FROM passes p WHERE p.from_id = ? AND p.to_id = u.id)
           AND NOT EXISTS (SELECT 1 FROM matches m WHERE (m.user_a = ? AND m.user_b = u.id) OR (m.user_a = u.id AND m.user_b = ?))
-        ORDER BY u.last_active DESC
+        ORDER BY EXISTS (SELECT 1 FROM boosts bo WHERE bo.user_id = u.id AND bo.expires_at > ?) DESC, u.last_active DESC
         LIMIT ?`,
-      [me.id, me.id, me.id, me.id, me.id, me.id, me.id, limit],
+      [me.id, me.id, me.id, me.id, me.id, me.id, me.id, nowIso(), limit],
     );
     const state = viewerState(me);
     const photoMap = photosByUser(rows.map((r) => r.id));
@@ -814,6 +1052,10 @@ export function createApp() {
           matched: state.likedMe.has(row.id),
         }),
       ),
+      premium: isPremium(me),
+      likes_limit: isPremium(me) ? null : FREE_LIKES_PER_DAY,
+      likes_remaining: likesRemaining(me),
+      likes_window_hours: 24,
     });
   });
 
@@ -1219,32 +1461,201 @@ export function createApp() {
 
   /* ---------------------------------- Premium ---------------------------------- */
 
+  function requestOrigin(req) {
+    const origin = req.headers.origin;
+    if (origin) {
+      try {
+        const url = new URL(origin);
+        return `${url.protocol}//${url.host}`;
+      } catch {
+        /* origine illisible : on retombe sur l’hôte de la requête */
+      }
+    }
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    return `${req.protocol || 'https'}://${host}`;
+  }
+
   app.get('/api/premium', requireAuth, (req, res) => {
     safeJson(res, 200, premiumInfo(req.user));
   });
 
+  // L'activation de démonstration est désactivée : aucun avantage sans paiement réel vérifié.
   app.post('/api/premium/activate', requireAuth, (req, res) => {
-    const me = req.user;
-    const now = Date.now();
-    const currentEnd = isPremium(me) ? new Date(me.premium_until).getTime() : now;
-    const endsAt = new Date(Math.max(now, currentEnd) + 30 * 86400_000).toISOString();
-    const startedAt = nowIso();
-    run('UPDATE users SET premium_until = ? WHERE id = ?', [endsAt, me.id]);
-    run(
-      `INSERT INTO subscriptions (user_id, plan, price_cents, currency, status, payment_provider, started_at, ends_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [me.id, 'monthly', PREMIUM_PRICE_CENTS, 'EUR', 'demo_active', null, startedAt, endsAt],
-    );
-    notify(me.id, 'premium', null, 'Votre espace Premium est actif (activation de démonstration, aucun paiement réel effectué).', '/premium');
-    const updated = get('SELECT * FROM users WHERE id = ?', [me.id]);
-    safeJson(res, 200, { ...mePayload(updated), activated_until: endsAt });
+    safeJson(res, 410, {
+      error:
+        'L’activation de démonstration n’existe plus : un abonnement Premium ne s’active qu’après un paiement réel confirmé par Stripe.',
+      code: 'ACTIVATION_DISABLED',
+    });
   });
 
   app.post('/api/premium/cancel', requireAuth, (req, res) => {
-    run('UPDATE users SET premium_until = NULL WHERE id = ?', [req.user.id]);
-    run('UPDATE subscriptions SET status = ? WHERE user_id = ? AND status = ?', ['demo_cancelled', req.user.id, 'demo_active']);
-    const updated = get('SELECT * FROM users WHERE id = ?', [req.user.id]);
-    safeJson(res, 200, mePayload(updated));
+    safeJson(res, 410, {
+      error: 'La résiliation s’effectue depuis le portail de facturation Stripe (bouton « Gérer mon abonnement » sur la page Premium).',
+      code: 'USE_BILLING_PORTAL',
+    });
+  });
+
+  // Crée une session Stripe Checkout : n'active rien, seul le webhook signé active l'abonnement.
+  app.post('/api/premium/checkout', requireAuth, async (req, res) => {
+    const me = req.user;
+    const cfg = stripeConfig();
+    if (!cfg.configured) {
+      return safeJson(res, 503, {
+        error: 'Paiements Stripe non configurés : aucun paiement ne peut être déclenché et aucune activation n’est effectuée.',
+        code: 'PAYMENTS_NOT_CONFIGURED',
+      });
+    }
+    if (isPremium(me)) {
+      return safeJson(res, 409, {
+        error: 'Votre abonnement Premium est déjà actif. Utilisez « Gérer mon abonnement » pour le modifier ou le résilier.',
+        code: 'ALREADY_SUBSCRIBED',
+      });
+    }
+    if (!rateLimit(`checkout:${me.id}`, 8, 10 * 60_000)) {
+      return safeJson(res, 429, { error: 'Trop de tentatives. Merci de réessayer dans quelques minutes.' });
+    }
+    try {
+      const session = await createCheckoutSession({
+        user: me,
+        origin: requestOrigin(req),
+        amountCents: PREMIUM_PRICE_CENTS,
+        currency: 'eur',
+      });
+      safeJson(res, 200, {
+        url: session.url,
+        session_id: session.id,
+        mode: cfg.mode,
+        activated: false,
+        note: 'Paiement sécurisé hébergé par Stripe. L’abonnement ne sera activé qu’après confirmation signée de Stripe.',
+      });
+    } catch (err) {
+      if (err instanceof StripeError) return safeJson(res, err.status, { error: err.message, code: err.code });
+      throw err;
+    }
+  });
+
+  // Portail de facturation Stripe : gestion du moyen de paiement et résiliation.
+  app.post('/api/premium/portal', requireAuth, async (req, res) => {
+    const me = req.user;
+    const cfg = stripeConfig();
+    if (!cfg.configured) {
+      return safeJson(res, 503, {
+        error: 'Paiements Stripe non configurés : la gestion de l’abonnement est indisponible.',
+        code: 'PAYMENTS_NOT_CONFIGURED',
+      });
+    }
+    const sub = subscriptionFor(me.id);
+    if (!sub?.provider_customer_id) {
+      return safeJson(res, 409, {
+        error: 'Aucun abonnement Stripe n’est associé à votre compte.',
+        code: 'NO_SUBSCRIPTION',
+      });
+    }
+    try {
+      const session = await createPortalSession({ customerId: sub.provider_customer_id, origin: requestOrigin(req) });
+      safeJson(res, 200, { url: session.url, session_id: session.id });
+    } catch (err) {
+      if (err instanceof StripeError) return safeJson(res, err.status, { error: err.message, code: err.code });
+      throw err;
+    }
+  });
+
+  // Webhook Stripe : seule source d'activation ou de retrait des avantages payants.
+  app.post('/api/stripe/webhook', (req, res) => {
+    const verified = verifyWebhookSignature(req.rawBody, req.headers['stripe-signature']);
+    if (!verified.ok) {
+      return safeJson(res, verified.status || 400, { error: verified.error, code: verified.code });
+    }
+    const result = applyStripeEvent(verified.event);
+    safeJson(res, 200, { received: true, duplicate: result.duplicate });
+  });
+
+  /* --------------------------- Boosts de visibilité ---------------------------- */
+
+  function boostInfo(user) {
+    const premium = isPremium(user);
+    const now = nowIso();
+    const activeBoost =
+      get('SELECT * FROM boosts WHERE user_id = ? AND expires_at > ? ORDER BY id DESC LIMIT 1', [user.id, now]) || null;
+    const lastBoost = get('SELECT * FROM boosts WHERE user_id = ? ORDER BY id DESC LIMIT 1', [user.id]) || null;
+    const cooldownEnd = lastBoost
+      ? new Date(new Date(lastBoost.started_at).getTime() + BOOST_COOLDOWN_HOURS * 3600_000).toISOString()
+      : null;
+    const cooldownActive = Boolean(cooldownEnd && new Date(cooldownEnd).getTime() > Date.now());
+    return {
+      premium,
+      duration_hours: BOOST_DURATION_HOURS,
+      cooldown_hours: BOOST_COOLDOWN_HOURS,
+      active_boost: activeBoost ? { started_at: activeBoost.started_at, expires_at: activeBoost.expires_at } : null,
+      next_available_at: cooldownActive ? cooldownEnd : null,
+      can_boost: premium && !activeBoost && !cooldownActive,
+    };
+  }
+
+  app.get('/api/boosts', requireAuth, (req, res) => {
+    safeJson(res, 200, boostInfo(req.user));
+  });
+
+  app.post('/api/boosts', requireAuth, (req, res) => {
+    const me = req.user;
+    if (!isPremium(me)) {
+      return safeJson(res, 403, {
+        error: 'Les boosts de visibilité sont réservés aux membres Premium.',
+        code: 'PREMIUM_REQUIRED',
+      });
+    }
+    const info = boostInfo(me);
+    if (info.active_boost) {
+      return safeJson(res, 409, {
+        error: 'Un boost est déjà actif sur votre profil.',
+        code: 'BOOST_ACTIVE',
+        active_boost: info.active_boost,
+      });
+    }
+    if (info.next_available_at) {
+      return safeJson(res, 409, {
+        error: `Vous pourrez relancer un boost à partir du ${info.next_available_at.slice(0, 10)}.`,
+        code: 'BOOST_COOLDOWN',
+        next_available_at: info.next_available_at,
+      });
+    }
+    const startedAt = nowIso();
+    const expiresAt = new Date(Date.parse(startedAt) + BOOST_DURATION_HOURS * 3600_000).toISOString();
+    run('INSERT INTO boosts (user_id, started_at, expires_at) VALUES (?, ?, ?)', [me.id, startedAt, expiresAt]);
+    safeJson(res, 201, {
+      message: `Boost activé : votre profil est mis en avant pendant ${BOOST_DURATION_HOURS} h.`,
+      ...boostInfo(me),
+    });
+  });
+
+  /* ------------------------------- Publicité (gratuit) ------------------------- */
+
+  const FREE_ADS = [
+    {
+      id: 'premium-promo',
+      sponsor: 'Entre adultes',
+      title: 'Entre adultes Premium — 9,99 € / mois',
+      text: 'Likes illimités, liste des personnes qui vous aiment, filtres avancés, boosts de visibilité et aucune publicité.',
+      cta: 'Découvrir Premium',
+      link: '/premium',
+    },
+    {
+      id: 'boost-promo',
+      sponsor: 'Entre adultes',
+      title: 'Envie d’être plus visible ?',
+      text: 'Avec Premium, boostez votre profil pour apparaître en tête du deck et des recherches.',
+      cta: 'Voir les avantages',
+      link: '/premium',
+    },
+  ];
+
+  app.get('/api/ads', requireAuth, (req, res) => {
+    const premium = isPremium(req.user);
+    safeJson(res, 200, {
+      premium,
+      ads_removed: premium,
+      ads: premium ? [] : FREE_ADS,
+    });
   });
 
   /* ---------------------------------- Divers ----------------------------------- */
