@@ -124,6 +124,15 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_photos_user ON photos(user_id, position);
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
 CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, id);
+CREATE TABLE IF NOT EXISTS passes (
+  from_id INTEGER NOT NULL,
+  to_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(from_id, to_id)
+);
+CREATE INDEX IF NOT EXISTS idx_likes_to ON likes(to_id);
+CREATE INDEX IF NOT EXISTS idx_matches_b ON matches(user_b);
+CREATE INDEX IF NOT EXISTS idx_passes_from ON passes(from_id, created_at);
 `;
 
 db.exec(SCHEMA);
