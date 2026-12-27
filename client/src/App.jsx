@@ -6,6 +6,8 @@ import Landing from './pages/Landing.jsx';
 import Login from './pages/Login.jsx';
 import Register from './pages/Register.jsx';
 import Discover from './pages/Discover.jsx';
+import Rencontres from './pages/Rencontres.jsx';
+import Matches from './pages/Matches.jsx';
 import MemberProfile from './pages/MemberProfile.jsx';
 import Likes from './pages/Likes.jsx';
 import Favorites from './pages/Favorites.jsx';
@@ -106,7 +108,9 @@ export default function App() {
         <Route path="/" element={<Landing />} />
         <Route path="/connexion" element={<Login />} />
         <Route path="/inscription" element={<Register />} />
-        <Route path="/decouvrir" element={<Protected><Discover /></Protected>} />
+        <Route path="/decouvrir" element={<Protected><Rencontres /></Protected>} />
+        <Route path="/recherche" element={<Protected><Discover /></Protected>} />
+        <Route path="/matchs" element={<Protected><Matches /></Protected>} />
         <Route path="/membres/:id" element={<Protected><MemberProfile /></Protected>} />
         <Route path="/likes" element={<Protected><Likes /></Protected>} />
         <Route path="/favoris" element={<Protected><Favorites /></Protected>} />
