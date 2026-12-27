@@ -227,7 +227,9 @@ export function createApp() {
   });
 
   const attempts = new Map();
+  const rateLimitEnabled = process.env.EA_DISABLE_RATE_LIMIT !== '1';
   function rateLimit(key, max, windowMs) {
+    if (!rateLimitEnabled) return true;
     const now = Date.now();
     const entry = attempts.get(key);
     if (!entry || entry.resetAt < now) {
