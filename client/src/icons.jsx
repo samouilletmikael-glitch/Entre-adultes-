@@ -162,3 +162,17 @@ export const IconSliders = (p) => (
     <circle cx="10" cy="16.5" r="2" />
   </Svg>
 );
+export const IconMore = (p) => (
+  <Svg {...p}>
+    <circle cx="5.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="18.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+  </Svg>
+);
+export const IconTrash = (p) => (
+  <Svg {...p}>
+    <path d="M5.2 7.2h13.6M9.4 7.2V4.9h5.2v2.3" />
+    <path d="M7 7.2l.9 11.6h8.2L17 7.2" />
+    <path d="M10.4 10.6v5.2M13.6 10.6v5.2" />
+  </Svg>
+);

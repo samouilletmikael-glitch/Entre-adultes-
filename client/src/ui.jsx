@@ -99,6 +99,35 @@ export function clockTime(iso) {
   return new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 }
 
+function startOfDay(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+export function dayKey(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+export function formatDay(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const today = startOfDay(new Date());
+  const day = startOfDay(d);
+  if (day === today) return "Aujourd'hui";
+  if (day === today - 86_400_000) return 'Hier';
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return d.toLocaleDateString(
+    'fr-FR',
+    sameYear ? { weekday: 'long', day: 'numeric', month: 'long' } : { day: 'numeric', month: 'long', year: 'numeric' },
+  );
+}
+
+export function formatStamp(iso) {
+  if (!iso) return '';
+  return `${formatDay(iso)} · ${clockTime(iso)}`;
+}
+
 export const PREFS = [
   'Sorties',
   'Sport',
