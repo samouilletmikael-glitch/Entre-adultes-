@@ -668,7 +668,8 @@ test('messagerie : photo et pseudonyme, dates, non lus, confidentialité stricte
   assert.equal(threadB.unread, 1);
   assert.equal(threadB.member.display_name, 'MsgAlice');
   assert.ok(threadB.member.avatar, 'photo de profil attendue dans la conversation');
-  assert.equal(threadB.last_message.body, 'Bonjour Bruno');
+  // Le dernier message est la réponse de Bruno ; le message d'Alice reste non lu.
+  assert.equal(threadB.last_message.body, 'Salut Alice');
   assert.equal(threadB.last_message.from_me, true);
   assert.ok(!Number.isNaN(Date.parse(threadB.last_message.created_at)));
   assert.equal(JSON.stringify(threadsB.json).includes('@exemple.fr'), false);
@@ -769,19 +770,19 @@ test('messagerie : signaler ou bloquer un membre depuis une conversation', async
   const stillOpen = await api(`/api/conversations/${convId}/messages`, { cookie: b.cookie });
   assert.equal(stillOpen.status, 200);
 
-  // Blocage depuis la conversation : accès coupé des deux côtés, liste vidée.
+  // Blocage depuis la conversation : le match et la conversation sont supprimés.
   const blocked = await api(`/api/blocks/${aId}`, { method: 'POST', cookie: b.cookie, body: {} });
   assert.equal(blocked.status, 200);
   const afterA = await api(`/api/conversations/${convId}/messages`, { cookie: a.cookie });
-  assert.equal(afterA.status, 403);
+  assert.equal(afterA.status, 404);
   const afterB = await api(`/api/conversations/${convId}/messages`, { cookie: b.cookie });
-  assert.equal(afterB.status, 403);
+  assert.equal(afterB.status, 404);
   const writeAfter = await api(`/api/conversations/${convId}/messages`, {
     method: 'POST',
     cookie: a.cookie,
     body: { body: 'Encore un message' },
   });
-  assert.equal(writeAfter.status, 403);
+  assert.equal(writeAfter.status, 404);
   const listA = await api('/api/messages', { cookie: a.cookie });
   assert.equal(listA.json.items.length, 0);
   const listB = await api('/api/messages', { cookie: b.cookie });
