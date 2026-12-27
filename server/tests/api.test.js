@@ -449,15 +449,21 @@ test('passer un profil : sort du deck et de la recherche, réversible', async ()
   assert.equal(like.status, 200);
   assert.equal(Number(get('SELECT COUNT(*) AS n FROM passes WHERE from_id = ? AND to_id = ?', [a.res.json.user.id, bId]).n), 0);
 
-  // Annulation : retrait d'un passe et réinitialisation complète.
-  await api(`/api/passes/${cId}`, { method: 'POST', cookie: a.cookie, body: {} });
-  await api(`/api/passes/${cId}`, { method: 'DELETE', cookie: a.cookie });
+  // Annulation : retrait d'un passe et réinitialisation complète (profil non liké).
+  const d = await register({ display_name: 'DeckD' });
+  const dId = d.res.json.user.id;
+  await api(`/api/passes/${dId}`, { method: 'POST', cookie: a.cookie, body: {} });
   const deck3 = await api('/api/deck', { cookie: a.cookie });
-  assert.equal(deck3.json.items.some((m) => m.id === cId), true);
-  await api(`/api/passes/${bId}`, { method: 'POST', cookie: a.cookie, body: {} });
+  assert.equal(deck3.json.items.some((m) => m.id === dId), false);
+  await api(`/api/passes/${dId}`, { method: 'DELETE', cookie: a.cookie });
+  const deck4 = await api('/api/deck', { cookie: a.cookie });
+  assert.equal(deck4.json.items.some((m) => m.id === dId), true);
+  await api(`/api/passes/${dId}`, { method: 'POST', cookie: a.cookie, body: {} });
   const reset = await api('/api/passes', { method: 'DELETE', cookie: a.cookie });
   assert.equal(reset.status, 200);
   assert.equal(Number(get('SELECT COUNT(*) AS n FROM passes WHERE from_id = ?', [a.res.json.user.id]).n), 0);
+  const deck5 = await api('/api/deck', { cookie: a.cookie });
+  assert.equal(deck5.json.items.some((m) => m.id === dId), true);
 });
 
 test('match automatique : like réciproque, création unique et page Mes Matchs', async () => {
@@ -484,7 +490,8 @@ test('match automatique : like réciproque, création unique et page Mes Matchs'
   assert.equal(again.status, 409);
   assert.equal(again.json.matched, true);
   assert.equal(again.json.conversation_id, back.json.conversation_id);
-  assert.equal(Number(get('SELECT COUNT(*) AS n FROM matches').n), 1);
+  const pair = [Math.min(aId, bId), Math.max(aId, bId)];
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM matches WHERE user_a = ? AND user_b = ?', pair).n), 1);
 
   const listA = await api('/api/matches', { cookie: a.cookie });
   assert.equal(listA.status, 200);
@@ -573,7 +580,8 @@ test('retrait d’un match : likes supprimés, conversation fermée, blocage dep
   assert.equal(afterBlockA.json.items.length, 0);
   const afterBlockB = await api('/api/matches', { cookie: b.cookie });
   assert.equal(afterBlockB.json.items.length, 0);
-  assert.equal(Number(get('SELECT COUNT(*) AS n FROM matches').n), 0);
+  const pair = [Math.min(aId, bId), Math.max(aId, bId)];
+  assert.equal(Number(get('SELECT COUNT(*) AS n FROM matches WHERE user_a = ? AND user_b = ?', pair).n), 0);
   const deckB = await api('/api/deck', { cookie: b.cookie });
   assert.equal(deckB.json.items.some((m) => m.id === aId), false);
 
