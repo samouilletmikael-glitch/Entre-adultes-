@@ -99,6 +99,18 @@ export function clockTime(iso) {
   return new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 }
 
+export const PREFS = [
+  'Sorties',
+  'Sport',
+  'Voyages',
+  'Culture',
+  'Cuisine',
+  'Nature',
+  'Musique',
+  'Animaux',
+  'Bien-être',
+  'Jeux',
+];
 export const GENDER_LABELS = { femme: 'Femme', homme: 'Homme', autre: 'Autre' };
 export const LOOKING_LABELS = { femme: 'Femmes', homme: 'Hommes', autre: 'Personnes non binaires', tous: 'Tout le monde' };
 export const RELATION_LABELS = {
