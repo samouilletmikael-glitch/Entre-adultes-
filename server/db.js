@@ -110,11 +110,35 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   plan TEXT NOT NULL,
   price_cents INTEGER NOT NULL,
   currency TEXT NOT NULL DEFAULT 'EUR',
-  status TEXT NOT NULL DEFAULT 'demo_active',
+  status TEXT NOT NULL DEFAULT 'pending',
   payment_provider TEXT,
+  provider_customer_id TEXT,
+  provider_subscription_id TEXT,
+  current_period_end TEXT,
+  cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
   started_at TEXT NOT NULL,
-  ends_at TEXT NOT NULL
+  ends_at TEXT NOT NULL,
+  updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS stripe_events (
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL,
+  processed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS like_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_id INTEGER NOT NULL,
+  to_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_like_log_from ON like_log(from_id, created_at);
+CREATE TABLE IF NOT EXISTS boosts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  started_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_boosts_user ON boosts(user_id, expires_at);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL,
@@ -184,4 +208,24 @@ export function run(sql, params = []) {
   const lastId = Number(get('SELECT last_insert_rowid() AS id')?.id ?? 0);
   persist();
   return { changes, id: lastId };
+}
+
+// Migrations douces : ajoute les colonnes manquantes aux bases déjà existantes.
+{
+  const existing = new Set(all('PRAGMA table_info(subscriptions)').map((c) => c.name));
+  const additions = [
+    ['provider_customer_id', 'TEXT'],
+    ['provider_subscription_id', 'TEXT'],
+    ['current_period_end', 'TEXT'],
+    ['cancel_at_period_end', 'INTEGER NOT NULL DEFAULT 0'],
+    ['updated_at', 'TEXT'],
+  ];
+  let changed = false;
+  for (const [name, ddl] of additions) {
+    if (!existing.has(name)) {
+      db.run(`ALTER TABLE subscriptions ADD COLUMN ${name} ${ddl}`);
+      changed = true;
+    }
+  }
+  if (changed) persist();
 }
