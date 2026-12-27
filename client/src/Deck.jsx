@@ -177,7 +177,7 @@ export default function Deck({ onSwitchSearch }) {
               {resetting ? 'Chargement…' : `Revoir les profils passés (${passedCount})`}
             </button>
           ) : null}
-          <button type="button" className="btn ghost" onClick={onSwitchSearch}>
+          <button type="button" className="btn ghost" onClick={() => onSwitchSearch?.()}>
             Rechercher un membre
           </button>
           <Link className="btn ghost" to="/matchs">
