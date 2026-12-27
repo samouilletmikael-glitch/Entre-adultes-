@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#17132b">
+  <title>Entre adultes — Démo</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">♡ Entre adultes</div>
+    <span class="tag">DÉMO</span>
+  </header>
+  <main>
+    <section class="intro">
+      <p class="eyebrow">FAITES DE NOUVELLES RENCONTRES</p>
+      <h1>Des rencontres qui vous ressemblent.</h1>
+      <p>Découvrez des profils et exprimez votre intérêt.</p>
+    </section>
+    <section class="panel">
+      <h2>Créer mon profil</h2>
+      <form id="profile-form">
+        <label>Votre prénom<input id="name" required maxlength="30" placeholder="Ex. Alex"></label>
+        <label>Votre âge<input id="age" type="number" min="18" max="120" required placeholder="18 ou plus"></label>
+        <label>Quelques mots sur vous<textarea id="bio" maxlength="240" placeholder="Présentez-vous en quelques mots"></textarea></label>
+        <button type="submit">Enregistrer mon profil sur cet appareil</button>
+      </form>
+      <p id="profile-status" class="muted" aria-live="polite"></p>
+    </section>
+    <section class="profiles">
+      <div class="section-head"><h2>Profils à découvrir</h2><span id="like-count">0 intérêt</span></div>
+      <div id="profile-list" class="cards"></div>
+    </section>
+    <section class="panel">
+      <h2>Mes intérêts</h2>
+      <ul id="likes-list"><li class="muted">Vous n'avez encore manifesté aucun intérêt.</li></ul>
+    </section>
+    <p class="notice">Prototype de démonstration uniquement. Les profils sont fictifs et les données restent sur cet appareil. Ce site n'est pas encore une vraie plateforme de rencontres.</p>
+  </main>
+  <footer>Entre adultes · Prototype</footer>
+  <script src="app.js"></script>
+</body>
+</html>
