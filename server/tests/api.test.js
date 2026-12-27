@@ -21,7 +21,7 @@ let baseUrl;
 before(async () => {
   const app = createApp();
   server = await new Promise((resolve) => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    const s = app.listen(0, '0.0.0.0', () => resolve(s));
   });
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
