@@ -592,11 +592,11 @@ test('retrait d’un match : likes supprimés, conversation fermée, blocage dep
   const report = await api('/api/reports', {
     method: 'POST',
     cookie: c.cookie,
-    body: { target_id: d.res.json.user.id, reason: 'Comportement déplacé', details: 'Messages insistants.' },
+    body: { target_id: d.res.json.user.id, reason: 'Harcèlement ou insultes', details: 'Messages insistants.' },
   });
   assert.equal(report.status, 201);
   const row = get('SELECT * FROM reports WHERE reporter_id = ? AND target_id = ?', [c.res.json.user.id, d.res.json.user.id]);
-  assert.equal(row.reason, 'Comportement déplacé');
+  assert.equal(row.reason, 'Harcèlement ou insultes');
 });
 
 test('confidentialité : deck, passes et matchs réservés aux membres connectés', async () => {

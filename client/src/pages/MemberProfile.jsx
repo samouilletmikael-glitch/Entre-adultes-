@@ -24,6 +24,7 @@ import {
   IconPin,
   IconStar,
   IconStarFill,
+  IconUnlink,
   IconX,
 } from '../icons.jsx';
 
@@ -107,7 +108,32 @@ export default function MemberProfile() {
       }
       refresh();
     } catch (err) {
-      setError(err.message || 'Action impossible pour le moment.');
+      if (err.status === 409 && err.code === 'ALREADY_LIKED') {
+        setMember((m) => ({ ...m, liked: true }));
+        setNotice('Vous avez déjà liké ce profil : un seul like par membre est autorisé.');
+        refresh();
+      } else {
+        setError(err.message || 'Action impossible pour le moment.');
+      }
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function removeMatch() {
+    if (!member || !member.matched) return;
+    setBusy('unmatch');
+    setError('');
+    setNotice('');
+    try {
+      await api(`/api/matches/${member.id}`, { method: 'DELETE' });
+      setMember((m) => ({ ...m, matched: false, liked: false }));
+      setConversationId(null);
+      setShowMatch(false);
+      setNotice(`Le match avec ${member.display_name} a été retiré.`);
+      refresh();
+    } catch (err) {
+      setError(err.message || 'Retrait du match impossible pour le moment.');
     } finally {
       setBusy('');
     }
@@ -299,17 +325,23 @@ export default function MemberProfile() {
         ) : null}
 
         <div className="action-bar">
-          <button type="button" className="btn full" onClick={toggleLike} disabled={busy !== ''} aria-pressed={Boolean(member.liked)}>
-            {member.liked ? (
-              <>
-                <IconHeartFill size={18} /> Like envoyé
-              </>
-            ) : (
-              <>
-                <IconHeart size={18} /> Liker {member.display_name}
-              </>
-            )}
-          </button>
+          {member.matched ? (
+            <button type="button" className="btn danger full" onClick={removeMatch} disabled={busy !== ''}>
+              <IconUnlink size={18} /> {busy === 'unmatch' ? 'Retrait du match…' : 'Retirer le match'}
+            </button>
+          ) : (
+            <button type="button" className="btn full" onClick={toggleLike} disabled={busy !== ''} aria-pressed={Boolean(member.liked)}>
+              {member.liked ? (
+                <>
+                  <IconHeartFill size={18} /> Like envoyé
+                </>
+              ) : (
+                <>
+                  <IconHeart size={18} /> Liker {member.display_name}
+                </>
+              )}
+            </button>
+          )}
           <button type="button" className="btn ghost" onClick={toggleFavorite} disabled={busy !== ''} aria-pressed={Boolean(member.favorited)}>
             {member.favorited ? (
               <>
