@@ -3,8 +3,9 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../api.js';
 import { useAuth } from '../App.jsx';
 import { Shell } from '../Shell.jsx';
-import { Alert, Avatar, Empty, Spinner, clockTime, timeAgo } from '../ui.jsx';
-import { IconArrowLeft, IconSend, IconChevron } from '../icons.jsx';
+import { Alert, Avatar, Empty, Spinner, clockTime, dayKey, formatDay, formatStamp, timeAgo } from '../ui.jsx';
+import { IconArrowLeft, IconMore, IconSend } from '../icons.jsx';
+import { ThreadMenuModal } from '../moderation.jsx';
 
 export default function Chat() {
   const { id } = useParams();
@@ -13,19 +14,26 @@ export default function Chat() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [firstUnreadId, setFirstUnreadId] = useState(null);
   const bodyRef = useRef(null);
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
     setError('');
+    setNotice('');
     setData(null);
+    setFirstUnreadId(null);
+    setMenuOpen(false);
     api(`/api/conversations/${id}/messages`)
       .then((res) => {
         if (!alive) return;
         setData(res);
+        setFirstUnreadId(res.first_unread_id ?? null);
         refresh();
       })
       .catch((err) => {
@@ -38,6 +46,33 @@ export default function Chat() {
       alive = false;
     };
   }, [id, refresh]);
+
+  // Reçoit les nouveaux messages pendant que la conversation reste ouverte.
+  const memberId = data?.member?.id;
+  useEffect(() => {
+    if (!memberId) return undefined;
+    let alive = true;
+    const timer = setInterval(async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const res = await api(`/api/conversations/${id}/messages`);
+        if (!alive) return;
+        setData((current) => {
+          if (!current) return current;
+          const lastKnown = current.items[current.items.length - 1]?.id ?? 0;
+          const lastIncoming = res.items[res.items.length - 1]?.id ?? 0;
+          if (lastIncoming <= lastKnown) return current;
+          return { ...current, items: res.items, member: res.member };
+        });
+      } catch {
+        /* reprise au prochain passage */
+      }
+    }, 12000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [id, memberId]);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -52,8 +87,10 @@ export default function Chat() {
     setError('');
     try {
       const message = await api(`/api/conversations/${id}/messages`, { method: 'POST', body: { body } });
-      setData((d) => (d ? { ...d, items: [...d.items, message] } : d));
+      setData((current) => (current ? { ...current, items: [...current.items, message] } : current));
+      setFirstUnreadId(null);
       setText('');
+      refresh?.();
     } catch (err) {
       setError(err.message || 'Envoi impossible pour le moment.');
     } finally {
@@ -70,6 +107,35 @@ export default function Chat() {
 
   const member = data?.member;
   const items = data?.items ?? [];
+
+  const rows = [];
+  let lastDay = '';
+  for (const message of items) {
+    const key = dayKey(message.created_at);
+    if (key !== lastDay) {
+      rows.push(
+        <div className="chat-day" key={`day-${key}-${message.id}`}>
+          {formatDay(message.created_at)}
+        </div>,
+      );
+      lastDay = key;
+    }
+    if (firstUnreadId && message.id === firstUnreadId) {
+      rows.push(
+        <div className="chat-day unread-divider" key="unread-divider">
+          Nouveaux messages
+        </div>,
+      );
+    }
+    rows.push(
+      <div key={message.id} className={`bubble-row ${message.from_me ? 'me' : 'them'}`}>
+        <div className={`bubble ${message.from_me ? 'me' : 'them'}`} title={formatStamp(message.created_at)}>
+          <span className="bubble-text">{message.body}</span>
+          <span className="bubble-time">{clockTime(message.created_at)}</span>
+        </div>
+      </div>,
+    );
+  }
 
   return (
     <Shell stats={me.stats} user={me.user}>
@@ -88,7 +154,10 @@ export default function Chat() {
               <Avatar src={member.avatar} name={member.display_name} size={44} />
               <span className="chat-who-text">
                 <strong>{member.display_name}</strong>
-                <span className="sub">{timeAgo(member.last_active)}</span>
+                <span className="sub">
+                  {member.city ? `${member.city} · ` : ''}
+                  {timeAgo(member.last_active)}
+                </span>
               </span>
             </Link>
           ) : (
@@ -97,13 +166,19 @@ export default function Chat() {
             </div>
           )}
           {member ? (
-            <Link to={`/membres/${member.id}`} className="icon-btn" aria-label={`Voir le profil de ${member.display_name}`}>
-              <IconChevron size={20} />
-            </Link>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={`Actions de la conversation avec ${member.display_name}`}
+              onClick={() => setMenuOpen(true)}
+            >
+              <IconMore size={20} />
+            </button>
           ) : null}
         </header>
 
         {error ? <Alert kind="error">{error}</Alert> : null}
+        {notice ? <Alert kind="info">{notice}</Alert> : null}
         {loading ? <Spinner label="Chargement de la conversation…" /> : null}
 
         {!loading && !member ? (
@@ -122,14 +197,7 @@ export default function Chat() {
                   <p className="sub">Écrivez le premier message pour lancer la conversation.</p>
                 </div>
               ) : null}
-              {items.map((message) => (
-                <div key={message.id} className={`bubble-row ${message.from_me ? 'me' : 'them'}`}>
-                  <div className="bubble">
-                    {message.body}
-                    <span className="bubble-time">{clockTime(message.created_at)}</span>
-                  </div>
-                </div>
-              ))}
+              {rows}
             </div>
 
             <form className="chat-form" onSubmit={send}>
@@ -150,6 +218,23 @@ export default function Chat() {
           </>
         ) : null}
       </div>
+
+      {menuOpen && member ? (
+        <ThreadMenuModal
+          member={member}
+          conversationId={id}
+          onClose={() => setMenuOpen(false)}
+          onDeleted={() => {
+            refresh?.();
+            navigate('/messages', { replace: true });
+          }}
+          onBlocked={() => {
+            refresh?.();
+            navigate('/messages', { replace: true });
+          }}
+          onReported={() => setNotice('Signalement envoyé. Notre équipe l’examine de façon confidentielle.')}
+        />
+      ) : null}
     </Shell>
   );
 }
