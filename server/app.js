@@ -95,11 +95,12 @@ function viewerState(me) {
   const liked = new Set(all('SELECT to_id FROM likes WHERE from_id = ?', [me.id]).map((r) => r.to_id));
   const likedMe = new Set(all('SELECT from_id FROM likes WHERE to_id = ?', [me.id]).map((r) => r.from_id));
   const favorites = new Set(all('SELECT target_id FROM favorites WHERE user_id = ?', [me.id]).map((r) => r.target_id));
+  const passed = new Set(all('SELECT to_id FROM passes WHERE from_id = ?', [me.id]).map((r) => r.to_id));
   const blocked = new Set([
     ...all('SELECT blocked_id FROM blocks WHERE blocker_id = ?', [me.id]).map((r) => r.blocked_id),
     ...all('SELECT blocker_id FROM blocks WHERE blocked_id = ?', [me.id]).map((r) => r.blocker_id),
   ]);
-  return { liked, likedMe, favorites, blocked };
+  return { liked, likedMe, favorites, blocked, passed };
 }
 
 function isBlockedBetween(a, b) {
@@ -169,7 +170,18 @@ function mePayload(user) {
     stats: {
       likes_received: Number(get('SELECT COUNT(*) AS n FROM likes WHERE to_id = ?', [user.id])?.n ?? 0),
       likes_sent: Number(get('SELECT COUNT(*) AS n FROM likes WHERE from_id = ?', [user.id])?.n ?? 0),
-      matches: Number(get('SELECT COUNT(*) AS n FROM matches WHERE user_a = ? OR user_b = ?', [user.id, user.id])?.n ?? 0),
+      matches: Number(
+        get(
+          `SELECT COUNT(*) AS n
+             FROM matches m
+             JOIN users u ON u.id = CASE WHEN m.user_a = ? THEN m.user_b ELSE m.user_a END
+            WHERE (m.user_a = ? OR m.user_b = ?)
+              AND EXISTS (SELECT 1 FROM likes l WHERE l.from_id = ? AND l.to_id = u.id)
+              AND EXISTS (SELECT 1 FROM likes l2 WHERE l2.from_id = u.id AND l2.to_id = ?)
+              AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = ? AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = ?))`,
+          [user.id, user.id, user.id, user.id, user.id, user.id, user.id],
+        )?.n ?? 0,
+      ),
       favorites: Number(get('SELECT COUNT(*) AS n FROM favorites WHERE user_id = ?', [user.id])?.n ?? 0),
       unread_notifications: Number(
         get('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL', [user.id])?.n ?? 0,
@@ -445,6 +457,8 @@ export function createApp() {
     const ageMin = clampInt(req.query.age_min, V.MIN_AGE, V.MAX_AGE, V.MIN_AGE);
     const ageMax = clampInt(req.query.age_max, V.MIN_AGE, V.MAX_AGE, V.MAX_AGE);
     const page = clampInt(req.query.page, 1, 500, 1);
+    const perPage = clampInt(req.query.per_page, 1, 24, PER_PAGE);
+    const excludeSeen = req.query.exclude_seen === '1';
 
     if ((relation || prefs.length > 0 || sort === 'affinity') && !premium) {
       return safeJson(res, 403, {
@@ -487,6 +501,14 @@ export function createApp() {
       'NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = ? AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = ?))',
     );
     params.push(me.id, me.id);
+    if (excludeSeen) {
+      where.push('NOT EXISTS (SELECT 1 FROM likes l WHERE l.from_id = ? AND l.to_id = u.id)');
+      where.push('NOT EXISTS (SELECT 1 FROM passes p WHERE p.from_id = ? AND p.to_id = u.id)');
+      where.push(
+        'NOT EXISTS (SELECT 1 FROM matches m WHERE (m.user_a = ? AND m.user_b = u.id) OR (m.user_a = u.id AND m.user_b = ?))',
+      );
+      params.push(me.id, me.id, me.id, me.id);
+    }
 
     let rows = all(`SELECT u.* FROM users u WHERE ${where.join(' AND ')}`, params);
     const myPrefs = new Set(parsePrefs(me.prefs));
@@ -509,8 +531,8 @@ export function createApp() {
     });
 
     const total = rows.length;
-    const pages = Math.max(1, Math.ceil(total / PER_PAGE));
-    const slice = rows.slice((page - 1) * PER_PAGE, page * PER_PAGE);
+    const pages = Math.max(1, Math.ceil(total / perPage));
+    const slice = rows.slice((page - 1) * perPage, page * perPage);
     const photoMap = photosByUser(slice.map((row) => row.id));
     const state = viewerState(me);
     const items = slice.map((row) =>
@@ -519,9 +541,10 @@ export function createApp() {
         likes_me: state.likedMe.has(row.id),
         favorited: state.favorites.has(row.id),
         matched: state.liked.has(row.id) && state.likedMe.has(row.id),
+        passed: state.passed.has(row.id),
       }),
     );
-    safeJson(res, 200, { items, total, page, pages, per_page: PER_PAGE, premium_decoded: premium });
+    safeJson(res, 200, { items, total, page, pages, per_page: perPage, premium_decoded: premium });
   });
 
   app.get('/api/members/:id', requireAuth, (req, res) => {
@@ -540,6 +563,7 @@ export function createApp() {
         likes_me: state.likedMe.has(target.id),
         favorited: state.favorites.has(target.id),
         matched,
+        passed: state.passed.has(target.id),
         blocked: state.blocked.has(target.id),
       }),
       conversation_id: conversation?.id ?? null,
@@ -548,27 +572,44 @@ export function createApp() {
 
   /* --------------------------- Likes, matchs, favoris -------------------------- */
 
+  function conversationIdFor(a, b) {
+    return get('SELECT id FROM conversations WHERE user_a = ? AND user_b = ?', orderedPair(a, b))?.id ?? null;
+  }
+
   app.post('/api/likes/:id', requireAuth, (req, res) => {
     const target = loadTarget(req, res);
     if (!target) return;
     const me = req.user;
     if (target.id === me.id) return safeJson(res, 400, { error: 'Vous ne pouvez pas vous liker vous-même.' });
     const already = get('SELECT 1 AS x FROM likes WHERE from_id = ? AND to_id = ?', [me.id, target.id]);
-    if (!already) {
-      run('INSERT INTO likes (from_id, to_id, created_at) VALUES (?, ?, ?)', [me.id, target.id, nowIso()]);
-      notify(target.id, 'like', me.id, `${me.display_name} vous a envoyé un like.`, `/membres/${me.id}`);
-    }
     const reciprocal = get('SELECT 1 AS x FROM likes WHERE from_id = ? AND to_id = ?', [target.id, me.id]);
+    if (already) {
+      const existingMatch = get('SELECT id FROM matches WHERE user_a = ? AND user_b = ?', orderedPair(me.id, target.id));
+      const isMatched = Boolean(existingMatch && reciprocal);
+      return safeJson(res, 409, {
+        error: 'Vous avez déjà liké ce profil.',
+        code: 'ALREADY_LIKED',
+        liked: true,
+        matched: isMatched,
+        conversation_id: isMatched ? conversationIdFor(me.id, target.id) : null,
+      });
+    }
+    run('INSERT INTO likes (from_id, to_id, created_at) VALUES (?, ?, ?)', [me.id, target.id, nowIso()]);
+    run('DELETE FROM passes WHERE from_id = ? AND to_id = ?', [me.id, target.id]);
+    notify(target.id, 'like', me.id, `${me.display_name} vous a envoyé un like.`, `/membres/${me.id}`);
     let matched = false;
+    let conversationId = null;
     if (reciprocal) {
       const created = ensureMatch(me.id, target.id);
       matched = true;
+      conversationId = conversationIdFor(me.id, target.id);
+      const link = conversationId ? `/messages/${conversationId}` : '/messages';
       if (created) {
-        notify(me.id, 'match', target.id, `C’est un match avec ${target.display_name} ! Vous pouvez échanger en privé.`, `/messages`);
-        notify(target.id, 'match', me.id, `C’est un match avec ${me.display_name} ! Vous pouvez échanger en privé.`, `/messages`);
+        notify(me.id, 'match', target.id, `C’est un match avec ${target.display_name} ! Vous pouvez échanger en privé.`, link);
+        notify(target.id, 'match', me.id, `C’est un match avec ${me.display_name} ! Vous pouvez échanger en privé.`, link);
       }
     }
-    safeJson(res, 200, { liked: true, matched });
+    safeJson(res, 200, { liked: true, matched, conversation_id: conversationId });
   });
 
   app.delete('/api/likes/:id', requireAuth, (req, res) => {
@@ -576,9 +617,71 @@ export function createApp() {
     if (!target) return;
     const me = req.user;
     run('DELETE FROM likes WHERE from_id = ? AND to_id = ?', [me.id, target.id]);
-    const stillMatched = get('SELECT 1 AS x FROM likes WHERE from_id = ? AND to_id = ?', [me.id, target.id]);
-    if (!stillMatched) removeMatch(me.id, target.id);
+    // Un match ne survit pas au retrait du like qui l’a créé : la conversation est également fermée.
+    removeMatch(me.id, target.id);
     safeJson(res, 200, { liked: false, matched: false });
+  });
+
+  /* --------------------------- Passer un profil (deck) -------------------------- */
+
+  app.get('/api/deck', requireAuth, (req, res) => {
+    const me = req.user;
+    const limit = clampInt(req.query.limit, 1, 20, 12);
+    const rows = all(
+      `SELECT u.* FROM users u
+        WHERE u.id <> ?
+          AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = ? AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = ?))
+          AND NOT EXISTS (SELECT 1 FROM likes l WHERE l.from_id = ? AND l.to_id = u.id)
+          AND NOT EXISTS (SELECT 1 FROM passes p WHERE p.from_id = ? AND p.to_id = u.id)
+          AND NOT EXISTS (SELECT 1 FROM matches m WHERE (m.user_a = ? AND m.user_b = u.id) OR (m.user_a = u.id AND m.user_b = ?))
+        ORDER BY u.last_active DESC
+        LIMIT ?`,
+      [me.id, me.id, me.id, me.id, me.id, me.id, me.id, limit],
+    );
+    const state = viewerState(me);
+    const photoMap = photosByUser(rows.map((r) => r.id));
+    const passedCount = Number(get('SELECT COUNT(*) AS n FROM passes WHERE from_id = ?', [me.id])?.n ?? 0);
+    safeJson(res, 200, {
+      items: rows.map((row) =>
+        serializeMember(row, photoMap, {
+          liked: state.liked.has(row.id),
+          likes_me: state.likedMe.has(row.id),
+          favorited: state.favorites.has(row.id),
+          passed: false,
+          matched: false,
+        }),
+      ),
+      has_more: rows.length === limit,
+      passed_count: passedCount,
+    });
+  });
+
+  app.post('/api/passes/:id', requireAuth, (req, res) => {
+    const target = loadTarget(req, res);
+    if (!target) return;
+    const me = req.user;
+    if (target.id === me.id) return safeJson(res, 400, { error: 'Vous ne pouvez pas passer votre propre profil.' });
+    if (get('SELECT 1 AS x FROM likes WHERE from_id = ? AND to_id = ?', [me.id, target.id])) {
+      return safeJson(res, 409, {
+        error: 'Vous avez déjà liké ce profil : retirez votre like avant de le passer.',
+        code: 'ALREADY_LIKED',
+        liked: true,
+      });
+    }
+    run('INSERT OR IGNORE INTO passes (from_id, to_id, created_at) VALUES (?, ?, ?)', [me.id, target.id, nowIso()]);
+    safeJson(res, 200, { passed: true });
+  });
+
+  app.delete('/api/passes/:id', requireAuth, (req, res) => {
+    const target = loadTarget(req, res);
+    if (!target) return;
+    run('DELETE FROM passes WHERE from_id = ? AND to_id = ?', [req.user.id, target.id]);
+    safeJson(res, 200, { passed: false });
+  });
+
+  app.delete('/api/passes', requireAuth, (req, res) => {
+    run('DELETE FROM passes WHERE from_id = ?', [req.user.id]);
+    safeJson(res, 200, { ok: true });
   });
 
   app.get('/api/likes/received', requireAuth, (req, res) => {
@@ -646,18 +749,53 @@ export function createApp() {
   app.get('/api/matches', requireAuth, (req, res) => {
     const me = req.user;
     const rows = all(
-      `SELECT m.created_at AS matched_at, u.*
+      `SELECT m.created_at AS matched_at, m.id AS match_id,
+              (SELECT c.id FROM conversations c
+                WHERE (c.user_a = m.user_a AND c.user_b = m.user_b) OR (c.user_a = m.user_b AND c.user_b = m.user_a)) AS conversation_id,
+              u.*
          FROM matches m
          JOIN users u ON u.id = CASE WHEN m.user_a = ? THEN m.user_b ELSE m.user_a END
         WHERE (m.user_a = ? OR m.user_b = ?)
+          AND EXISTS (SELECT 1 FROM likes l WHERE l.from_id = ? AND l.to_id = u.id)
+          AND EXISTS (SELECT 1 FROM likes l2 WHERE l2.from_id = u.id AND l2.to_id = ?)
           AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = ? AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = ?))
         ORDER BY m.created_at DESC`,
-      [me.id, me.id, me.id, me.id, me.id],
+      [me.id, me.id, me.id, me.id, me.id, me.id, me.id],
     );
     const photoMap = photosByUser(rows.map((r) => r.id));
-    safeJson(res, 200, {
-      items: rows.map((row) => serializeMember(row, photoMap, { matched_at: row.matched_at, matched: true })),
+    const items = rows.map((row) => {
+      const unread = row.conversation_id
+        ? Number(
+            get('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL', [
+              row.conversation_id,
+              me.id,
+            ])?.n ?? 0,
+          )
+        : 0;
+      return serializeMember(row, photoMap, {
+        matched: true,
+        matched_at: row.matched_at,
+        conversation_id: row.conversation_id ?? null,
+        unread,
+      });
     });
+    safeJson(res, 200, { count: items.length, items });
+  });
+
+  app.delete('/api/matches/:id', requireAuth, (req, res) => {
+    const targetId = Number(req.params.id);
+    if (!Number.isInteger(targetId) || targetId <= 0) return safeJson(res, 400, { error: 'Membre invalide.' });
+    const me = req.user;
+    if (targetId === me.id) return safeJson(res, 400, { error: 'Membre invalide.' });
+    if (!get('SELECT 1 AS x FROM users WHERE id = ?', [targetId])) {
+      return safeJson(res, 404, { error: 'Ce profil n’existe plus.' });
+    }
+    const existing = get('SELECT id FROM matches WHERE user_a = ? AND user_b = ?', orderedPair(me.id, targetId));
+    if (!existing) return safeJson(res, 404, { error: 'Match introuvable.' });
+    removeMatch(me.id, targetId);
+    // Le like envoyé est retiré : la réciproque disparaît et le profil redevient disponible.
+    run('DELETE FROM likes WHERE from_id = ? AND to_id = ?', [me.id, targetId]);
+    safeJson(res, 200, { ok: true, matched: false });
   });
 
   app.get('/api/favorites', requireAuth, (req, res) => {
@@ -895,6 +1033,7 @@ export function createApp() {
     run('INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)', [me.id, target, iso]);
     run('DELETE FROM likes WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)', [me.id, target, target, me.id]);
     run('DELETE FROM favorites WHERE (user_id = ? AND target_id = ?) OR (user_id = ? AND target_id = ?)', [me.id, target, target, me.id]);
+    run('DELETE FROM passes WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)', [me.id, target, target, me.id]);
     removeMatch(me.id, target);
     safeJson(res, 200, { blocked: true });
   });
