@@ -95,6 +95,7 @@ function premiumInfo(user) {
     period: 'mois',
     payment_configured: cfg.configured,
     payment_provider: 'stripe',
+    provider: stripeSub ? stripeSub.payment_provider : null,
     payment_mode: cfg.configured ? cfg.mode : null,
     publishable_key: cfg.publishableKey,
     payment_note: cfg.configured
@@ -956,6 +957,7 @@ export function createApp() {
           liked: state.liked.has(row.id),
           likes_me: state.likedMe.has(row.id),
           favorited: state.favorites.has(row.id),
+          boosted: state.boosted.has(row.id),
           passed: false,
           matched: false,
         }),
