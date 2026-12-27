@@ -113,15 +113,65 @@ function orderedPair(a, b) {
   return a < b ? [a, b] : [b, a];
 }
 
+// Crée une notification pour un membre. Un membre n'est jamais notifié de sa
+// propre activité, ni d'un membre qu'il a bloqué (ou qui l'a bloqué). Une
+// notification non lue identique (même type, même auteur, même lien) est
+// conservée telle quelle plutôt que dupliquée : plusieurs messages reçus avant
+// lecture donnent une seule alerte.
 function notify(userId, type, actorId, body, link = '') {
+  const actor = actorId ?? null;
+  if (actor && actor === userId) return;
+  if (actor && isBlockedBetween(userId, actor)) return;
+  if (actor) {
+    const existing = get(
+      'SELECT id FROM notifications WHERE user_id = ? AND type = ? AND actor_id = ? AND link = ? AND read_at IS NULL',
+      [userId, type, actor, link],
+    );
+    if (existing) return;
+  }
   run('INSERT INTO notifications (user_id, type, actor_id, body, link, created_at) VALUES (?, ?, ?, ?, ?, ?)', [
     userId,
     type,
-    actorId ?? null,
+    actor,
     body,
     link,
     nowIso(),
   ]);
+}
+
+// Un auteur bloqué (dans un sens ou dans l'autre) disparaît des notifications :
+// ni visible, ni compté dans les non-lus.
+const NOTIF_VISIBLE = `NOT EXISTS (
+  SELECT 1 FROM blocks b
+   WHERE (b.blocker_id = n.user_id AND b.blocked_id = n.actor_id)
+      OR (b.blocker_id = n.actor_id AND b.blocked_id = n.user_id)
+)`;
+
+function unreadNotificationsFor(userId) {
+  return Number(
+    get(
+      `SELECT COUNT(*) AS n FROM notifications n
+        WHERE n.user_id = ? AND n.read_at IS NULL AND ${NOTIF_VISIBLE}`,
+      [userId],
+    )?.n ?? 0,
+  );
+}
+
+function deleteNotificationsBetween(a, b, types = null) {
+  if (types && types.length) {
+    const marks = types.map(() => '?').join(', ');
+    run(
+      `DELETE FROM notifications
+        WHERE ((user_id = ? AND actor_id = ?) OR (user_id = ? AND actor_id = ?))
+          AND type IN (${marks})`,
+      [a, b, b, a, ...types],
+    );
+  } else {
+    run(
+      'DELETE FROM notifications WHERE (user_id = ? AND actor_id = ?) OR (user_id = ? AND actor_id = ?)',
+      [a, b, b, a],
+    );
+  }
 }
 
 function ensureMatch(a, b) {
@@ -136,6 +186,8 @@ function ensureMatch(a, b) {
 function removeMatch(a, b) {
   const [x, y] = orderedPair(a, b);
   run('DELETE FROM matches WHERE user_a = ? AND user_b = ?', [x, y]);
+  // Les alertes de match et de message liées à cette paire n'ont plus d'objet.
+  deleteNotificationsBetween(x, y, ['match', 'message']);
   const conv = get('SELECT id FROM conversations WHERE user_a = ? AND user_b = ?', [x, y]);
   if (conv) {
     run('DELETE FROM messages WHERE conversation_id = ?', [conv.id]);
@@ -203,9 +255,7 @@ function mePayload(user) {
         )?.n ?? 0,
       ),
       favorites: Number(get('SELECT COUNT(*) AS n FROM favorites WHERE user_id = ?', [user.id])?.n ?? 0),
-      unread_notifications: Number(
-        get('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL', [user.id])?.n ?? 0,
-      ),
+      unread_notifications: unreadNotificationsFor(user.id),
       unread_messages: unreadMessagesFor(user.id),
     },
     limits: {
@@ -637,6 +687,7 @@ export function createApp() {
     if (!target) return;
     const me = req.user;
     run('DELETE FROM likes WHERE from_id = ? AND to_id = ?', [me.id, target.id]);
+    deleteNotificationsBetween(me.id, target.id, ['like']);
     // Un match ne survit pas au retrait du like qui l’a créé : la conversation est également fermée.
     removeMatch(me.id, target.id);
     safeJson(res, 200, { liked: false, matched: false });
@@ -1016,6 +1067,46 @@ export function createApp() {
 
   /* ------------------------------ Notifications ------------------------------- */
 
+  // Un like reçu n'est nominatif que pour un abonné Premium, comme dans la liste
+  // des likes reçus : en espace gratuit, le membre est prévenu d'un like sans
+  // savoir qui l'a envoyé, et la notification renvoie vers l'offre Premium. Matchs
+  // et messages, eux, sont accessibles à tous les abonnements.
+  function serializeNotification(row, premium, photoMap) {
+    let body = row.body;
+    let link = row.link;
+    let locked = false;
+    let actor = row.actor_id && row.actor_name
+      ? {
+          id: row.actor_id,
+          display_name: row.actor_name,
+          avatar: (photoMap.get(row.actor_id) || [])[0] || null,
+        }
+      : null;
+
+    if (row.type === 'like') {
+      if (premium && actor) {
+        body = `${actor.display_name} vous a envoyé un like.`;
+        link = `/membres/${actor.id}`;
+      } else {
+        body = 'Un membre vous a envoyé un like. Passez Premium pour découvrir qui.';
+        link = '/premium';
+        locked = true;
+        actor = null;
+      }
+    }
+
+    return {
+      id: row.id,
+      type: row.type,
+      body,
+      link,
+      read: Boolean(row.read_at),
+      created_at: row.created_at,
+      locked,
+      actor,
+    };
+  }
+
   app.get('/api/notifications', requireAuth, (req, res) => {
     const me = req.user;
     const rows = all(
@@ -1023,25 +1114,17 @@ export function createApp() {
               u.display_name AS actor_name
          FROM notifications n
          LEFT JOIN users u ON u.id = n.actor_id
-        WHERE n.user_id = ?
+        WHERE n.user_id = ? AND ${NOTIF_VISIBLE}
         ORDER BY n.id DESC
         LIMIT 60`,
       [me.id],
     );
     const photoMap = photosByUser(rows.map((r) => r.actor_id).filter(Boolean));
+    const premium = isPremium(me);
     safeJson(res, 200, {
-      items: rows.map((row) => ({
-        id: row.id,
-        type: row.type,
-        body: row.body,
-        link: row.link,
-        read: Boolean(row.read_at),
-        created_at: row.created_at,
-        actor: row.actor_id
-          ? { id: row.actor_id, display_name: row.actor_name, avatar: (photoMap.get(row.actor_id) || [])[0] || null }
-          : null,
-      })),
-      unread: rows.filter((row) => !row.read_at).length,
+      items: rows.map((row) => serializeNotification(row, premium, photoMap)),
+      unread: unreadNotificationsFor(me.id),
+      premium,
     });
   });
 
@@ -1053,7 +1136,20 @@ export function createApp() {
     } else {
       run('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL', [iso, req.user.id]);
     }
-    safeJson(res, 200, { ok: true, unread: Number(get('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL', [req.user.id])?.n ?? 0) });
+    safeJson(res, 200, { ok: true, unread: unreadNotificationsFor(req.user.id) });
+  });
+
+  app.delete('/api/notifications', requireAuth, (req, res) => {
+    const result = run('DELETE FROM notifications WHERE user_id = ?', [req.user.id]);
+    safeJson(res, 200, { ok: true, deleted: result.changes ?? 0, unread: 0 });
+  });
+
+  app.delete('/api/notifications/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return safeJson(res, 400, { error: 'Notification invalide.' });
+    // La condition user_id = ? garantit qu'un membre ne peut supprimer que ses propres notifications.
+    const result = run('DELETE FROM notifications WHERE id = ? AND user_id = ?', [id, req.user.id]);
+    safeJson(res, 200, { ok: true, deleted: result.changes ?? 0, unread: unreadNotificationsFor(req.user.id) });
   });
 
   /* -------------------------- Blocage et signalement --------------------------- */
@@ -1085,6 +1181,7 @@ export function createApp() {
     run('DELETE FROM favorites WHERE (user_id = ? AND target_id = ?) OR (user_id = ? AND target_id = ?)', [me.id, target, target, me.id]);
     run('DELETE FROM passes WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)', [me.id, target, target, me.id]);
     removeMatch(me.id, target);
+    deleteNotificationsBetween(me.id, target);
     safeJson(res, 200, { blocked: true });
   });
 
