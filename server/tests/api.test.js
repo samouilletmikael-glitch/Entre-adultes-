@@ -557,7 +557,7 @@ test('Stripe : intégration préparée, webhooks signés et vérification des ab
     // Un compte gratuit ne peut pas accéder au portail sans abonnement enregistré.
     const other = await register();
     const portal = await api('/api/premium/portal', { method: 'POST', cookie: other.cookie });
-    assert.equal(portal.status, 400);
+    assert.equal(portal.status, 409);
     assert.equal(portal.json.code, 'NO_SUBSCRIPTION');
   } finally {
     delete process.env.STRIPE_SECRET_KEY;

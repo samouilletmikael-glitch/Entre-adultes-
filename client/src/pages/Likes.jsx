@@ -5,6 +5,7 @@ import { useAuth } from '../App.jsx';
 import { Shell, PageHead, BellButton } from '../Shell.jsx';
 import { Alert, Avatar, Empty, Spinner, timeAgo } from '../ui.jsx';
 import { IconHeart, IconLock, IconX } from '../icons.jsx';
+import AdSlot from '../AdSlot.jsx';
 
 export default function Likes() {
   const { me, refresh } = useAuth();
@@ -49,6 +50,11 @@ export default function Likes() {
       setReceived((r) =>
         r ? { ...r, items: r.items.map((it) => (it.id === item.id ? { ...it, liked_back: true, matched } : it)) } : r,
       );
+      setSent((s) =>
+        s && typeof s.likes_remaining === 'number'
+          ? { ...s, likes_remaining: Math.max(0, s.likes_remaining - 1) }
+          : s,
+      );
       if (matched) {
         setMatch(item);
         setNotice('');
@@ -67,7 +73,18 @@ export default function Likes() {
     setNotice('');
     try {
       await api(`/api/likes/${item.id}`, { method: 'DELETE' });
-      setSent((s) => (s ? { ...s, items: s.items.filter((it) => it.id !== item.id) } : s));
+      setSent((s) =>
+        s
+          ? {
+              ...s,
+              items: s.items.filter((it) => it.id !== item.id),
+              likes_remaining:
+                typeof s.likes_remaining === 'number' && s.likes_limit
+                  ? Math.min(s.likes_limit, s.likes_remaining + 1)
+                  : s.likes_remaining,
+            }
+          : s,
+      );
       refresh();
     } catch (err) {
       setError(err.message || 'Action impossible pour le moment.');
@@ -139,6 +156,8 @@ export default function Likes() {
               </div>
             ) : null}
 
+            {!received.premium ? <AdSlot /> : null}
+
             {receivedItems.length === 0 ? (
               <Empty
                 icon={<IconHeart size={26} />}
@@ -190,6 +209,22 @@ export default function Likes() {
 
         {tab === 'sent' && sent ? (
           <>
+            {sent.premium ? (
+              <div className="quota-note">
+                <span>
+                  <IconHeart size={14} /> Likes illimités avec votre abonnement Premium.
+                </span>
+              </div>
+            ) : sent.likes_limit ? (
+              <div className={sent.likes_remaining === 0 ? 'premium-lock' : 'quota-note'}>
+                <span>
+                  <IconHeart size={14} /> Il vous reste {sent.likes_remaining} like
+                  {sent.likes_remaining > 1 ? 's' : ''} sur {sent.likes_limit} par 24 h.
+                </span>
+                <Link to="/premium">Likes illimités</Link>
+              </div>
+            ) : null}
+
             {sentItems.length === 0 ? (
               <Empty
                 icon={<IconHeart size={26} />}
