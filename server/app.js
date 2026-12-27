@@ -139,8 +139,27 @@ function removeMatch(a, b) {
   const conv = get('SELECT id FROM conversations WHERE user_a = ? AND user_b = ?', [x, y]);
   if (conv) {
     run('DELETE FROM messages WHERE conversation_id = ?', [conv.id]);
+    run('DELETE FROM conversation_hides WHERE conversation_id = ?', [conv.id]);
     run('DELETE FROM conversations WHERE id = ?', [conv.id]);
   }
+}
+
+function hideConversationFor(userId, conversationId) {
+  run('INSERT OR REPLACE INTO conversation_hides (user_id, conversation_id, hidden_at) VALUES (?, ?, ?)', [
+    userId,
+    conversationId,
+    nowIso(),
+  ]);
+}
+
+function unhideConversationFor(userId, conversationId) {
+  run('DELETE FROM conversation_hides WHERE user_id = ? AND conversation_id = ?', [userId, conversationId]);
+}
+
+function isConversationHidden(userId, conversationId) {
+  return Boolean(
+    get('SELECT 1 AS x FROM conversation_hides WHERE user_id = ? AND conversation_id = ?', [userId, conversationId]),
+  );
 }
 
 function unreadMessagesFor(userId) {
@@ -151,8 +170,9 @@ function unreadMessagesFor(userId) {
          JOIN conversations c ON c.id = m.conversation_id
         WHERE (c.user_a = ? OR c.user_b = ?)
           AND m.sender_id <> ?
-          AND m.read_at IS NULL`,
-      [userId, userId, userId],
+          AND m.read_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM conversation_hides h WHERE h.conversation_id = c.id AND h.user_id = ?)`,
+      [userId, userId, userId, userId],
     )?.n ?? 0,
   );
 }
@@ -877,6 +897,7 @@ export function createApp() {
         run('INSERT INTO conversations (user_a, user_b, created_at) VALUES (?, ?, ?)', [x, y, nowIso()]);
         conv = get('SELECT * FROM conversations WHERE user_a = ? AND user_b = ?', [x, y]);
       }
+      if (isConversationHidden(me.id, conv.id)) return null;
       const last = get('SELECT body, sender_id, created_at FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1', [conv.id]);
       const unread = Number(
         get('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL', [conv.id, me.id])?.n ?? 0,
@@ -890,7 +911,7 @@ export function createApp() {
           : null,
         unread,
       };
-    });
+    }).filter(Boolean);
     threads.sort((a, b) => {
       const ta = a.last_message?.created_at || a.matched_at;
       const tb = b.last_message?.created_at || b.matched_at;
@@ -906,7 +927,12 @@ export function createApp() {
     if (found.error) return safeJson(res, 404, { error: found.error });
     const { conv, otherId } = found;
     if (isBlockedBetween(req.user.id, otherId)) return safeJson(res, 403, { error: 'Interaction impossible avec ce membre.' });
+    if (!get('SELECT 1 AS x FROM matches WHERE user_a = ? AND user_b = ?', orderedPair(req.user.id, otherId))) {
+      return safeJson(res, 403, { error: 'La messagerie privée est réservée aux profils avec lesquels vous avez un match.' });
+    }
+    unhideConversationFor(req.user.id, id);
     const messages = all('SELECT id, sender_id, body, read_at, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC', [id]);
+    const firstUnread = messages.find((m) => m.sender_id !== req.user.id && !m.read_at) || null;
     run('UPDATE messages SET read_at = ? WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL', [
       nowIso(),
       id,
@@ -923,6 +949,7 @@ export function createApp() {
     safeJson(res, 200, {
       conversation_id: id,
       member: serializeMember(other, photoMap, { matched: true }),
+      first_unread_id: firstUnread ? firstUnread.id : null,
       items: messages.map((m) => ({
         id: m.id,
         from_me: m.sender_id === req.user.id,
@@ -955,6 +982,8 @@ export function createApp() {
       body,
       iso,
     ]);
+    unhideConversationFor(otherId, conv.id);
+    unhideConversationFor(req.user.id, conv.id);
     const link = `/messages/${conv.id}`;
     const existingNotif = get(
       "SELECT id FROM notifications WHERE user_id = ? AND type = 'message' AND actor_id = ? AND read_at IS NULL AND link = ?",
@@ -962,6 +991,27 @@ export function createApp() {
     );
     if (!existingNotif) notify(otherId, 'message', req.user.id, `${req.user.display_name} vous a écrit.`, link);
     safeJson(res, 201, { id: result.id, from_me: true, body, created_at: iso, read: false });
+  });
+
+  app.delete('/api/conversations/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return safeJson(res, 400, { error: 'Conversation invalide.' });
+    const found = conversationFor(req.user.id, id);
+    if (found.error) return safeJson(res, 404, { error: found.error });
+    const { conv } = found;
+    hideConversationFor(req.user.id, conv.id);
+    const iso = nowIso();
+    run('UPDATE messages SET read_at = ? WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL', [
+      iso,
+      conv.id,
+      req.user.id,
+    ]);
+    run("UPDATE notifications SET read_at = ? WHERE user_id = ? AND type = 'message' AND read_at IS NULL AND link = ?", [
+      iso,
+      req.user.id,
+      `/messages/${conv.id}`,
+    ]);
+    safeJson(res, 200, { hidden: true });
   });
 
   /* ------------------------------ Notifications ------------------------------- */

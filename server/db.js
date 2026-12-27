@@ -133,6 +133,13 @@ CREATE TABLE IF NOT EXISTS passes (
 CREATE INDEX IF NOT EXISTS idx_likes_to ON likes(to_id);
 CREATE INDEX IF NOT EXISTS idx_matches_b ON matches(user_b);
 CREATE INDEX IF NOT EXISTS idx_passes_from ON passes(from_id, created_at);
+CREATE TABLE IF NOT EXISTS conversation_hides (
+  user_id INTEGER NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  hidden_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hides_user ON conversation_hides(user_id);
 `;
 
 db.exec(SCHEMA);
