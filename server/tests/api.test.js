@@ -88,9 +88,9 @@ test('inscription sans confirmation de majorité refusée', async () => {
 });
 
 test('inscription valide, session httpOnly et profil personnel', async () => {
-  const { res, cookie } = await register();
+  const { res, cookie } = await register({ email: 'alice@exemple.fr' });
   assert.equal(res.status, 201);
-  assert.equal(res.json.user.email, 'test1@exemple.fr');
+  assert.equal(res.json.user.email, 'alice@exemple.fr');
   assert.equal(res.json.premium.price_cents, 999);
   assert.equal(res.json.premium.payment_configured, false);
   assert.equal(JSON.stringify(res.json).includes('password_hash'), false);
@@ -99,7 +99,7 @@ test('inscription valide, session httpOnly et profil personnel', async () => {
   assert.match(raw, /HttpOnly/);
   assert.match(raw, /SameSite=Lax/);
 
-  const stored = get('SELECT password_hash FROM users WHERE email = ?', ['test1@exemple.fr']);
+  const stored = get('SELECT password_hash FROM users WHERE email = ?', ['alice@exemple.fr']);
   assert.match(stored.password_hash, /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
 
   const me = await api('/api/me', { cookie });
@@ -111,12 +111,12 @@ test('inscription valide, session httpOnly et profil personnel', async () => {
 test('connexion : mauvais mot de passe refusé, bon mot de passe accepté', async () => {
   const bad = await api('/api/auth/login', {
     method: 'POST',
-    body: { email: 'test1@exemple.fr', password: 'mauvais-mot-de-passe' },
+    body: { email: 'alice@exemple.fr', password: 'mauvais-mot-de-passe' },
   });
   assert.equal(bad.status, 401);
   const good = await api('/api/auth/login', {
     method: 'POST',
-    body: { email: 'test1@exemple.fr', password: 'MotDePasse2026' },
+    body: { email: 'alice@exemple.fr', password: 'MotDePasse2026' },
   });
   assert.equal(good.status, 200);
   const cookie = cookieOf(good);
