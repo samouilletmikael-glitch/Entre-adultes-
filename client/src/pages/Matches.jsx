@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api.js';
 import { useAuth } from '../App.jsx';
-import { Shell, PageHead } from '../Shell.jsx';
+import { BellButton, Shell, PageHead } from '../Shell.jsx';
 import { Alert, Avatar, Empty, Modal, Spinner, timeAgo } from '../ui.jsx';
 import { IconBlock, IconChat, IconFlag, IconMatch, IconUnlink } from '../icons.jsx';
 
@@ -118,6 +118,7 @@ export default function Matches() {
         <PageHead
           title="Mes Matchs"
           subtitle={count ? `${count} rencontre${count > 1 ? 's' : ''} réciproque${count > 1 ? 's' : ''}` : 'Vos rencontres réciproques'}
+          right={<BellButton unread={stats.unread_notifications || 0} />}
         />
 
         {error ? <Alert kind="error">{error}</Alert> : null}

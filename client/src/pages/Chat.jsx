@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../api.js';
 import { useAuth } from '../App.jsx';
-import { Shell } from '../Shell.jsx';
+import { BellButton, Shell } from '../Shell.jsx';
 import { Alert, Avatar, Empty, Spinner, clockTime, dayKey, formatDay, formatStamp, timeAgo } from '../ui.jsx';
 import { IconArrowLeft, IconMore, IconSend } from '../icons.jsx';
 import { ThreadMenuModal } from '../moderation.jsx';
@@ -165,6 +165,7 @@ export default function Chat() {
               <strong>Conversation</strong>
             </div>
           )}
+          <BellButton unread={me.stats?.unread_notifications || 0} />
           {member ? (
             <button
               type="button"
