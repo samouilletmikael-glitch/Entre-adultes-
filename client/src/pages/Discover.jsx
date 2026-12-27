@@ -6,6 +6,7 @@ import { Shell, PageHead, BellButton } from '../Shell.jsx';
 import { Alert, Avatar, Empty, Spinner } from '../ui.jsx';
 import { IconSearch, IconSliders, IconX, IconLock } from '../icons.jsx';
 import MemberCard from '../MemberCard.jsx';
+import AdSlot from '../AdSlot.jsx';
 
 const PREFS = ['Sorties', 'Sport', 'Voyages', 'Culture', 'Cuisine', 'Nature', 'Musique', 'Animaux', 'Bien-être', 'Jeux'];
 const GENDER_OPTS = [
@@ -146,7 +147,10 @@ export default function Discover() {
       }
       refresh();
     } catch (err) {
-      setNotice({ text: err.message || 'Action impossible pour le moment.' });
+      setNotice({
+        text: err.message || 'Action impossible pour le moment.',
+        premium: err.code === 'PREMIUM_REQUIRED',
+      });
     } finally {
       setBusyId(null);
     }
@@ -200,6 +204,8 @@ export default function Discover() {
           subtitle="Des membres réels, tous majeurs et proches de vous."
           right={<BellButton unread={me.stats?.unread_notifications} />}
         />
+
+        {!premium ? <AdSlot /> : null}
 
         <div className="search-bar">
           <IconSearch size={18} />

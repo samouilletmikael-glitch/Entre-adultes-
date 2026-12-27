@@ -386,8 +386,8 @@ export default function Account() {
             <strong>{premiumActive ? 'Espace Premium actif' : 'Offre gratuite'}</strong>
             <p className="sub">
               {premiumActive
-                ? `9,99 € / mois — ${me.premium?.until ? `jusqu’au ${formatDate(me.premium.until)}` : 'sans engagement'} (démonstration, aucun paiement réel).`
-                : 'Passez à Premium pour voir qui vous a liké et débloquer les filtres avancés.'}
+                ? `9,99 € / mois — ${me.premium?.until ? `actif jusqu’au ${formatDate(me.premium.until)}` : 'sans engagement'}. Renouvellement et résiliation gérés depuis la page Premium.`
+                : 'Passez à Premium (9,99 € / mois) pour les likes illimités, voir qui vous a liké, les filtres avancés, les boosts et une expérience sans publicité.'}
             </p>
           </div>
           <Link className={`btn small${premiumActive ? ' ghost' : ' gold'}`} to="/premium">
