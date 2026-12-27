@@ -142,7 +142,7 @@ function userIdForStripeObject(obj) {
   if (Number.isInteger(fromMeta) && fromMeta > 0) return fromMeta;
   const ref = Number(obj?.client_reference_id);
   if (Number.isInteger(ref) && ref > 0) return ref;
-  const row = subscriptionRowByProvider(obj?.subscription || obj?.id);
+  const row = subscriptionRowByProvider(obj?.subscription || obj?.parent?.subscription_details?.subscription || obj?.id);
   if (row) return row.user_id;
   if (obj?.customer) {
     const byCustomer = get('SELECT user_id FROM subscriptions WHERE provider_customer_id = ? ORDER BY id DESC LIMIT 1', [
@@ -191,7 +191,8 @@ function applyStripeEvent(event) {
     userId = userIdForStripeObject(obj);
     if (userId && get('SELECT 1 AS x FROM users WHERE id = ?', [userId])) {
       const row = ensureStripeSubscriptionRow({ userId, customerId: obj.customer, subscriptionId: obj.id });
-      const endIso = toIsoFromUnix(obj.current_period_end);
+      // Compatibilité avec les versions récentes de l'API Stripe : la fin de période est portée par les items.
+      const endIso = toIsoFromUnix(obj.current_period_end ?? obj.items?.data?.[0]?.current_period_end);
       const active = ACTIVE_SUB_STATUSES.has(status);
       run(
         `UPDATE subscriptions
@@ -223,7 +224,7 @@ function applyStripeEvent(event) {
       }
     }
   } else if (type === 'invoice.payment_failed') {
-    const row = subscriptionRowByProvider(obj.subscription);
+    const row = subscriptionRowByProvider(obj.subscription || obj.parent?.subscription_details?.subscription);
     if (row) {
       userId = row.user_id;
       const subRow = get('SELECT 1 AS x FROM users WHERE id = ?', [userId]);
