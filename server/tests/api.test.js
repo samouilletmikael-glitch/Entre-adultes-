@@ -294,7 +294,10 @@ test('Premium : offre 9,99 €/mois, conditions, aucune activation sans paiement
   assert.equal(info.json.active, false);
   assert.equal(info.json.payment_configured, false);
   assert.equal(info.json.payment_provider, 'stripe');
-  assert.equal(info.json.benefits.length, 6);
+  assert.equal(info.json.benefits.length, 7);
+  assert.equal(info.json.benefits.some((b) => b.includes('Likes illimités')), true);
+  assert.equal(info.json.benefits.some((b) => b.includes('sans publicité')), true);
+  assert.equal(info.json.benefits.some((b) => b.includes('Boosts de visibilité')), true);
   assert.ok(info.json.conditions.renewal.length > 0);
   assert.ok(info.json.conditions.cancellation.length > 0);
   assert.ok(info.json.conditions.payment.length > 0);
