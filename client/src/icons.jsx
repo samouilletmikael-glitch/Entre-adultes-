@@ -113,6 +113,25 @@ export const IconLogout = (p) => (
     <path d="m15 8.2 3.8 3.8-3.8 3.8M18.8 12H9.5" />
   </Svg>
 );
+export const IconMatch = (p) => (
+  <Svg {...p}>
+    <path d="M12 20.3S4.5 15.7 4.5 9.8A4.3 4.3 0 0 1 12 6.6a4.3 4.3 0 0 1 7.5 3.2c0 5.9-7.5 10.5-7.5 10.5Z" />
+    <path d="M9 11.6 11.1 13.7 15.2 9.6" />
+  </Svg>
+);
+export const IconUnlink = (p) => (
+  <Svg {...p}>
+    <path d="M9.5 14.5 14.5 9.5" />
+    <path d="M11 6.8 12.6 5.2a3.6 3.6 0 0 1 5.1 5.1L16.1 12" />
+    <path d="M7.9 12 6.3 13.6a3.6 3.6 0 0 0 5.1 5.1l1.6-1.6" />
+  </Svg>
+);
+export const IconUndo = (p) => (
+  <Svg {...p}>
+    <path d="M4 9h9.5a5.5 5.5 0 0 1 0 11H8" />
+    <path d="M7.5 5.5 4 9l3.5 3.5" />
+  </Svg>
+);
 export const IconPin = (p) => (
   <Svg {...p}>
     <path d="M12 21s-5.8-5.1-5.8-9.8a5.8 5.8 0 1 1 11.6 0C17.8 15.9 12 21 12 21Z" />
