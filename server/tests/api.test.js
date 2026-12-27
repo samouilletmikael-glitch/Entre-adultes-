@@ -625,3 +625,167 @@ test('confidentialité : deck, passes et matchs réservés aux membres connecté
   assert.equal(matches.status, 200);
   assert.equal(JSON.stringify(matches.json).includes('@exemple.fr'), false);
 });
+
+test('messagerie : photo et pseudonyme, dates, non lus, confidentialité stricte et suppression de sa liste', async () => {
+  const a = await register({ display_name: 'MsgAlice' });
+  const b = await register({ display_name: 'MsgBruno' });
+  const intruder = await register({ display_name: 'MsgIntrus' });
+  const aId = a.res.json.user.id;
+  const bId = b.res.json.user.id;
+  await api('/api/me/photos', { method: 'POST', cookie: a.cookie, body: { image: PNG_1PX } });
+
+  // Sans match réciproque, aucune conversation n'existe.
+  await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  const threadsAOneWay = await api('/api/messages', { cookie: a.cookie });
+  assert.equal(threadsAOneWay.json.items.length, 0);
+  const noConv = await api('/api/conversations/999999/messages', { cookie: a.cookie });
+  assert.equal(noConv.status, 404);
+
+  const matched = await api(`/api/likes/${aId}`, { method: 'POST', cookie: b.cookie });
+  assert.equal(matched.json.matched, true);
+  const convId = matched.json.conversation_id;
+
+  const first = await api(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { body: 'Bonjour Bruno' },
+  });
+  assert.equal(first.status, 201);
+  assert.equal(first.json.from_me, true);
+  assert.ok(!Number.isNaN(Date.parse(first.json.created_at)), 'date ISO attendue à la création');
+  const second = await api(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: b.cookie,
+    body: { body: 'Salut Alice' },
+  });
+  assert.equal(second.status, 201);
+  assert.equal(second.json.from_me, true);
+
+  // Liste de Bruno : non lu, photo + pseudonyme du correspondant, aperçu daté.
+  const threadsB = await api('/api/messages', { cookie: b.cookie });
+  const threadB = threadsB.json.items.find((t) => t.id === convId);
+  assert.ok(threadB, 'conversation attendue dans la liste de Bruno');
+  assert.equal(threadB.unread, 1);
+  assert.equal(threadB.member.display_name, 'MsgAlice');
+  assert.ok(threadB.member.avatar, 'photo de profil attendue dans la conversation');
+  assert.equal(threadB.last_message.body, 'Bonjour Bruno');
+  assert.equal(threadB.last_message.from_me, true);
+  assert.ok(!Number.isNaN(Date.parse(threadB.last_message.created_at)));
+  assert.equal(JSON.stringify(threadsB.json).includes('@exemple.fr'), false);
+  const meB = await api('/api/me', { cookie: b.cookie });
+  assert.equal(meB.json.stats.unread_messages, 1);
+
+  // Un tiers ne peut ni lire, ni écrire, ni supprimer ; un visiteur non connecté est refusé.
+  const readByIntruder = await api(`/api/conversations/${convId}/messages`, { cookie: intruder.cookie });
+  assert.equal(readByIntruder.status, 404);
+  const writeByIntruder = await api(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: intruder.cookie,
+    body: { body: 'Intrusion' },
+  });
+  assert.equal(writeByIntruder.status, 404);
+  const listIntruder = await api('/api/messages', { cookie: intruder.cookie });
+  assert.equal(listIntruder.json.items.length, 0);
+  const anonRead = await api(`/api/conversations/${convId}/messages`);
+  assert.equal(anonRead.status, 401);
+  const anonList = await api('/api/messages');
+  assert.equal(anonList.status, 401);
+  const anonDelete = await api(`/api/conversations/${convId}`, { method: 'DELETE' });
+  assert.equal(anonDelete.status, 401);
+  const anonWrite = await api(`/api/conversations/${convId}/messages`, { method: 'POST', body: { body: 'x' } });
+  assert.equal(anonWrite.status, 401);
+
+  // Ouverture par Bruno : premier message non lu signalé, messages datés, puis marqués comme lus.
+  const opened = await api(`/api/conversations/${convId}/messages`, { cookie: b.cookie });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.json.first_unread_id, first.json.id);
+  assert.equal(opened.json.items.length, 2);
+  assert.equal(opened.json.items.every((m) => !Number.isNaN(Date.parse(m.created_at))), true);
+  assert.equal(opened.json.items[0].from_me, false);
+  assert.equal(opened.json.member.display_name, 'MsgAlice');
+  assert.ok(opened.json.member.avatar);
+  assert.equal(JSON.stringify(opened.json).includes('@exemple.fr'), false);
+  assert.equal(JSON.stringify(opened.json).includes('password_hash'), false);
+
+  const threadsBAfter = await api('/api/messages', { cookie: b.cookie });
+  assert.equal(threadsBAfter.json.items.find((t) => t.id === convId).unread, 0);
+  const meBAfter = await api('/api/me', { cookie: b.cookie });
+  assert.equal(meBAfter.json.stats.unread_messages, 0);
+
+  // Suppression par Bruno de sa propre liste : masquée pour lui, conservée pour Alice.
+  const hidden = await api(`/api/conversations/${convId}`, { method: 'DELETE', cookie: b.cookie });
+  assert.equal(hidden.status, 200);
+  assert.equal(hidden.json.hidden, true);
+  const listB = await api('/api/messages', { cookie: b.cookie });
+  assert.equal(listB.json.items.some((t) => t.id === convId), false);
+  const listA = await api('/api/messages', { cookie: a.cookie });
+  assert.equal(listA.json.items.some((t) => t.id === convId), true);
+  const stillReadableA = await api(`/api/conversations/${convId}/messages`, { cookie: a.cookie });
+  assert.equal(stillReadableA.status, 200);
+  assert.equal(stillReadableA.json.items.length, 2);
+  const intruderDelete = await api(`/api/conversations/${convId}`, { method: 'DELETE', cookie: intruder.cookie });
+  assert.equal(intruderDelete.status, 404);
+
+  // Un nouveau message d'Alice fait réapparaître la conversation chez Bruno avec un non lu.
+  const again = await api(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { body: 'Tu es toujours là ?' },
+  });
+  assert.equal(again.status, 201);
+  const listB2 = await api('/api/messages', { cookie: b.cookie });
+  const back = listB2.json.items.find((t) => t.id === convId);
+  assert.ok(back, 'la conversation doit réapparaître après un nouveau message');
+  assert.equal(back.unread, 1);
+  assert.equal(back.last_message.body, 'Tu es toujours là ?');
+  const meB2 = await api('/api/me', { cookie: b.cookie });
+  assert.equal(meB2.json.stats.unread_messages, 1);
+  const notifsB = await api('/api/notifications', { cookie: b.cookie });
+  assert.equal(notifsB.json.items.some((n) => n.type === 'message'), true);
+});
+
+test('messagerie : signaler ou bloquer un membre depuis une conversation', async () => {
+  const a = await register({ display_name: 'ModAlice' });
+  const b = await register({ display_name: 'ModBruno' });
+  const aId = a.res.json.user.id;
+  const bId = b.res.json.user.id;
+  await api(`/api/likes/${bId}`, { method: 'POST', cookie: a.cookie });
+  const matched = await api(`/api/likes/${aId}`, { method: 'POST', cookie: b.cookie });
+  const convId = matched.json.conversation_id;
+  await api(`/api/conversations/${convId}/messages`, { method: 'POST', cookie: a.cookie, body: { body: 'Message déplacé' } });
+  await api(`/api/conversations/${convId}/messages`, { method: 'POST', cookie: b.cookie, body: { body: 'Réponse' } });
+
+  // Signalement depuis la conversation, avec motif et détails.
+  const report = await api('/api/reports', {
+    method: 'POST',
+    cookie: b.cookie,
+    body: { target_id: aId, reason: 'Harcèlement ou insultes', details: 'Depuis la messagerie.' },
+  });
+  assert.equal(report.status, 201);
+  const row = get('SELECT * FROM reports WHERE reporter_id = ? AND target_id = ?', [bId, aId]);
+  assert.equal(row.reason, 'Harcèlement ou insultes');
+  assert.equal(row.details, 'Depuis la messagerie.');
+  // Signaler ne coupe pas la conversation.
+  const stillOpen = await api(`/api/conversations/${convId}/messages`, { cookie: b.cookie });
+  assert.equal(stillOpen.status, 200);
+
+  // Blocage depuis la conversation : accès coupé des deux côtés, liste vidée.
+  const blocked = await api(`/api/blocks/${aId}`, { method: 'POST', cookie: b.cookie, body: {} });
+  assert.equal(blocked.status, 200);
+  const afterA = await api(`/api/conversations/${convId}/messages`, { cookie: a.cookie });
+  assert.equal(afterA.status, 403);
+  const afterB = await api(`/api/conversations/${convId}/messages`, { cookie: b.cookie });
+  assert.equal(afterB.status, 403);
+  const writeAfter = await api(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { body: 'Encore un message' },
+  });
+  assert.equal(writeAfter.status, 403);
+  const listA = await api('/api/messages', { cookie: a.cookie });
+  assert.equal(listA.json.items.length, 0);
+  const listB = await api('/api/messages', { cookie: b.cookie });
+  assert.equal(listB.json.items.length, 0);
+  const meA = await api('/api/me', { cookie: a.cookie });
+  assert.equal(meA.json.stats.unread_messages, 0);
+});
