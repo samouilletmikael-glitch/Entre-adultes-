@@ -311,6 +311,14 @@ test('Premium : offre 9,99 €/mois, conditions, aucune activation sans paiement
   assert.equal(portalNoSub.status, 503);
   const activation = await api('/api/premium/activate', { method: 'POST', cookie });
   assert.equal(activation.status, 410);
+  // L'endpoint protégé exige une session pour toute méthode HTTP, puis refuse toujours l'activation.
+  const activationGet = await api('/api/premium/activate', { cookie });
+  assert.equal(activationGet.status, 410);
+  assert.equal(activationGet.json.code, 'ACTIVATION_DISABLED');
+  const activationAnon = await api('/api/premium/activate');
+  assert.equal(activationAnon.status, 401);
+  const activationAnonPost = await api('/api/premium/activate', { method: 'POST' });
+  assert.equal(activationAnonPost.status, 401);
   const cancel = await api('/api/premium/cancel', { method: 'POST', cookie });
   assert.equal(cancel.status, 410);
 

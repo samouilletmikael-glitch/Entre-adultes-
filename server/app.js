@@ -1482,7 +1482,8 @@ export function createApp() {
   });
 
   // L'activation de démonstration est désactivée : aucun avantage sans paiement réel vérifié.
-  app.post('/api/premium/activate', requireAuth, (req, res) => {
+  // Toute méthode HTTP exige d'abord une session (401 sans connexion), puis se voit refuser l'activation (410).
+  app.all('/api/premium/activate', requireAuth, (req, res) => {
     safeJson(res, 410, {
       error:
         'L’activation de démonstration n’existe plus : un abonnement Premium ne s’active qu’après un paiement réel confirmé par Stripe.',
