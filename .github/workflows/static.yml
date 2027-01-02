@@ -1,4 +1,3 @@
-
 name: Deploy Entre adultes
 
 on:
@@ -16,25 +15,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-
       - name: Install and build
-        working-directory: entre-adultes complet
+        working-directory: "entre-adultes complet"
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run build
         env:
           VITE_BASE_PATH: /Entre-adultes-/
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: entre-adultes complet/dist
-
+          path: "entre-adultes complet/dist"
   deploy:
     needs: build
     runs-on: ubuntu-latest
