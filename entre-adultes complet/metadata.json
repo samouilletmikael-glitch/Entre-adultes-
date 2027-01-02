@@ -1,0 +1,6 @@
+{
+  "name": "Entre adultes",
+  "description": "Plateforme de rencontres réservée aux adultes de 18 ans et plus pour faire de belles rencontres amicales, amoureuses ou libres, dans un cadre moderne, chaleureux et confidentiel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
