@@ -1,0 +1,28 @@
+name: Deploy Stripe webhook
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'entre-adultes complet/supabase/functions/stripe-webhook/**'
+      - '.github/workflows/deploy-stripe-webhook.yml'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Deploy stripe-webhook
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          mkdir -p "entre-adultes complet/supabase"
+          printf 'project_id = "xpyswmvedmljoexinbam"\n\n[functions.stripe-webhook]\nverify_jwt = false\n' > "entre-adultes complet/supabase/config.toml"
+          supabase --workdir "entre-adultes complet" functions deploy stripe-webhook --project-ref xpyswmvedmljoexinbam --no-verify-jwt
